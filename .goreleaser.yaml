@@ -1,0 +1,12 @@
+version: 2
+project_name: codex-context-panel
+dist: .work/release-build
+builds:
+  - id: windows-x64
+    main: .
+    binary: codex-context-panel
+    env: [CGO_ENABLED=0]
+    goos: [windows]
+    goarch: [amd64]
+    flags: [-trimpath]
+    ldflags: ["-s -w"]

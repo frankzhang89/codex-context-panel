@@ -1,0 +1,21 @@
+{
+  "name": "codex-context-panel",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc --noEmit && vite build"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "echarts": "^6.0.0"
+  },
+  "devDependencies": {
+    "vite": "^7.0.0",
+    "typescript": "^5.9.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "vite-plugin-singlefile": "^2.3.0"
+  }
+}

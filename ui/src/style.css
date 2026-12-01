@@ -1,0 +1,151 @@
+:root {
+  color-scheme: light dark;
+  font:
+    14px/1.5 Inter,
+    "Segoe UI",
+    sans-serif;
+  color: CanvasText;
+  background: Canvas;
+}
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+}
+main {
+  max-width: 1080px;
+  margin: auto;
+  padding: clamp(12px, 3vw, 32px);
+}
+header,
+nav,
+.stats,
+.filters,
+.pager {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+header {
+  justify-content: space-between;
+}
+h1 {
+  font-size: 20px;
+}
+h2 {
+  font-size: 16px;
+  margin: 24px 0 8px;
+}
+button,
+input,
+select {
+  font: inherit;
+  color: inherit;
+  border: 1px solid color-mix(in srgb, CanvasText 22%, transparent);
+  background: Canvas;
+  border-radius: 6px;
+  padding: 5px 9px;
+}
+button {
+  cursor: pointer;
+}
+button:focus-visible,
+input:focus-visible,
+select:focus-visible {
+  outline: 2px solid #098e84;
+}
+nav {
+  margin: 8px 0 18px;
+}
+nav button[aria-pressed="true"] {
+  background: #126d65;
+  color: white;
+}
+.filters {
+  align-items: end;
+  margin-bottom: 16px;
+}
+.filters label {
+  display: grid;
+  gap: 3px;
+  max-width: 100%;
+  font-size: 12px;
+}
+.filters label:has(input[type="checkbox"]) {
+  display: block;
+}
+.filters input:not([type="checkbox"]) {
+  width: 145px;
+}
+.filters select {
+  max-width: 100%;
+}
+.hero,
+.stats {
+  padding: 14px 0;
+  border-bottom: 1px solid color-mix(in srgb, CanvasText 18%, transparent);
+}
+.hero strong {
+  display: block;
+  font-size: clamp(32px, 5vw, 50px);
+  line-height: 1.2;
+  letter-spacing: -0.04em;
+}
+.hero em {
+  font:
+    normal 14px Inter,
+    sans-serif;
+  letter-spacing: 0;
+}
+.stats {
+  gap: 16px 32px;
+}
+.stats b,
+small {
+  display: block;
+}
+.stats b {
+  font-size: 18px;
+}
+small,
+.heading {
+  opacity: 0.72;
+}
+aside {
+  margin: 10px 0;
+  padding: 10px;
+  background: color-mix(in srgb, #e3a53f 14%, Canvas);
+}
+.chart {
+  height: 195px;
+}
+.row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 76px 90px;
+  width: 100%;
+  gap: 8px;
+  text-align: right;
+  padding: 8px;
+  border: 0;
+  border-bottom: 1px solid color-mix(in srgb, CanvasText 15%, transparent);
+  border-radius: 0;
+}
+.row span:first-child {
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+article {
+  padding: 8px 14px;
+  overflow-wrap: anywhere;
+  background: color-mix(in srgb, #52958f 8%, Canvas);
+}
+article p {
+  margin: 3px 0;
+}
+.pager {
+  margin: 6px 0;
+}

@@ -1,0 +1,5 @@
+{"timestamp":"2026-01-01T12:00:00Z","type":"session_meta","payload":{"id":"mixed","cwd":"/demo/sample","model_provider":"example"}}
+{"timestamp":"2026-01-01T12:00:01Z","type":"turn_context","payload":{"turn_id":"T1","model":"sample-model","model_context_window":8000}}
+{"timestamp":"2026-01-01T12:00:04Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":500}}}}
+{"timestamp":"2026-01-01T12:00:02Z","type":"token_usage_record","payload":{"response_id":"M1","usage":{"input_tokens":180,"cached_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":0,"total_tokens":200}}}
+{"timestamp":"2026-01-01T12:00:03Z","type":"token_usage_record","payload":{"response_id":"M2","usage":{"input_tokens":270,"cached_input_tokens":0,"output_tokens":30,"reasoning_output_tokens":0,"total_tokens":300}}}

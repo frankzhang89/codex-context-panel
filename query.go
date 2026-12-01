@@ -1,0 +1,417 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"time"
+)
+
+type Args struct {
+	Thread   string `json:"thread,omitempty"`
+	Turn     string `json:"turn,omitempty"`
+	Children bool   `json:"children,omitempty"`
+	Project  string `json:"project,omitempty"`
+	Model    string `json:"model,omitempty"`
+	From     string `json:"from,omitempty"`
+	To       string `json:"to,omitempty"`
+	Zone     string `json:"zone,omitempty"`
+	Cursor   int    `json:"cursor,omitempty"`
+	Limit    int    `json:"limit,omitempty"`
+}
+type Counts struct{ Total, Input, Cached, Output, Responses, Tools, Turns, Unassigned, Opening, Covered, CoveredInput int64 }
+
+func (c *Counts) add(e Event) {
+	n, _ := e.Usage.amount()
+	if e.Kind != "response" && e.Kind != "opening" && e.Kind != "residual" {
+		n = 0
+	}
+	c.Total += n
+	switch e.Kind {
+	case "response":
+		c.Responses++
+	case "residual":
+		c.Unassigned += n
+		return
+	case "opening":
+		c.Opening += n
+		return
+	case "tool":
+		c.Tools++
+		return
+	default:
+		return
+	}
+	if e.Usage.Input != nil {
+		c.Input += *e.Usage.Input
+	}
+	if e.Usage.Output != nil {
+		c.Output += *e.Usage.Output
+	}
+	// The hit-rate numerator and denominator must describe the same responses.
+	if e.Usage.Cached != nil && e.Usage.Input != nil && *e.Usage.Cached <= *e.Usage.Input {
+		c.Covered++
+		c.CoveredInput += *e.Usage.Input
+		c.Cached += *e.Usage.Cached
+	}
+}
+
+type Ledger struct {
+	Events   []Event
+	Sessions map[string]Context
+	Issues   int
+}
+
+// Each interval represents one advance of a continuous cumulative counter.
+type interval struct {
+	start, end, covered int64
+	sample              Event
+	opening             bool
+	sameTurn            bool
+}
+type segment struct {
+	intervals []interval
+	responses []Event
+}
+
+// Match detailed responses to snapshot intervals before adding their remaining
+// usage. This keeps a response that appears in both sources from counting twice.
+func (s *segment) finish(l *Ledger) {
+	spans := s.intervals
+	for _, e := range s.responses {
+		n, ok := e.Usage.amount()
+		if !ok {
+			l.Issues++
+			continue
+		}
+		var i int
+		if e.Anchor != nil {
+			anchor, ok := e.Anchor.amount()
+			if !ok {
+				l.Issues++
+				continue
+			}
+			i = sort.Search(len(spans), func(i int) bool { return spans[i].end >= anchor })
+			if i < len(spans) && anchor-n < spans[i].start {
+				l.Issues++
+				continue
+			}
+		} else {
+			// Unanchored detail can replace a residual only inside its observation interval.
+			i = sort.Search(len(spans), func(i int) bool { return spans[i].sample.Time >= e.Time })
+			if i < len(spans) && e.Turn != "" && spans[i].sameTurn && spans[i].sample.Turn != e.Turn {
+				l.Issues++
+				continue
+			}
+		}
+		if i < len(spans) {
+			spans[i].covered += n
+		}
+	}
+	for _, v := range spans {
+		remainder := v.end - v.start - v.covered
+		if remainder < 0 {
+			l.Issues++
+			continue
+		}
+		if remainder == 0 {
+			continue
+		}
+		e := v.sample
+		e.Kind = "residual"
+		e.Usage = Usage{Total: &remainder}
+		if v.opening {
+			e.Kind = "opening"
+		}
+		if !v.sameTurn || v.opening {
+			e.Turn = ""
+		}
+		l.Events = append(l.Events, e)
+	}
+}
+func reconcile(events []Event) Ledger {
+	l := Ledger{Sessions: map[string]Context{}}
+	seen := map[string]Event{}
+	segs := map[string]*segment{}
+	for _, e := range events {
+		if e.Kind == "bad" {
+			l.Issues++
+			continue
+		}
+		if e.Kind == "session" || l.Sessions[e.Thread].Thread == "" {
+			l.Sessions[e.Thread] = e.Context
+		}
+		s := segs[e.Thread]
+		if s == nil {
+			s = &segment{}
+			segs[e.Thread] = s
+		}
+		if (e.Kind == "response" || e.Kind == "tool") && e.ID != "" {
+			key := e.Kind + "|" + e.Provider + "|" + e.ID
+			if prev, ok := seen[key]; ok {
+				a, _ := prev.Usage.amount()
+				b, _ := e.Usage.amount()
+				if a != b {
+					l.Issues++
+				}
+				continue
+			}
+			seen[key] = e
+		}
+		switch e.Kind {
+		case "response":
+			s.responses = append(s.responses, e)
+		case "snapshot":
+			n, ok := e.Usage.amount()
+			if !ok {
+				l.Issues++
+				continue
+			}
+			start := int64(0)
+			sameTurn := e.FromStart
+			if k := len(s.intervals); k > 0 {
+				prev := s.intervals[k-1]
+				start = prev.end
+				sameTurn = prev.sample.Turn == e.Turn
+				if n < start {
+					// A falling counter starts a separate cumulative sequence.
+					s.finish(&l)
+					*s = segment{}
+					start = 0
+					e.FromStart = false
+					sameTurn = false
+					l.Issues++
+				}
+			}
+			if n > start || len(s.intervals) == 0 {
+				s.intervals = append(s.intervals, interval{start: start, end: n, sample: e, opening: len(s.intervals) == 0 && !e.FromStart, sameTurn: sameTurn})
+			}
+		}
+		l.Events = append(l.Events, e)
+	}
+	for _, s := range segs {
+		s.finish(&l)
+	}
+	sort.SliceStable(l.Events, func(i, j int) bool { return l.Events[i].Time < l.Events[j].Time })
+	return l
+}
+
+type Row struct {
+	ID, Project, Model, Time string
+	Counts
+}
+type Result struct {
+	Revision        int64
+	Updated, State  string
+	Issues          int
+	Summary         Counts
+	Rows, Days      []Row
+	Events, Trend   []Event
+	Latest          *Event
+	InputDelta      *int64
+	AfterCompaction bool
+	Next            int
+}
+
+func page[T any](rows []T, a Args) ([]T, int) {
+	n := a.Limit
+	if n < 1 || n > 200 {
+		n = 50
+	}
+	i := min(max(a.Cursor, 0), len(rows))
+	j := min(i+n, len(rows))
+	next := 0
+	if j < len(rows) {
+		next = j
+	}
+	return rows[i:j], next
+}
+func summarize(l Ledger, name string, a Args, r *Result) error {
+	loc := time.UTC
+	if a.Zone != "" {
+		var err error
+		loc, err = time.LoadLocation(a.Zone)
+		if err != nil {
+			return fmt.Errorf("unknown time zone")
+		}
+	}
+	if (name == "get_session" || name == "get_turn") && l.Sessions[a.Thread].Thread == "" {
+		return fmt.Errorf("session not indexed")
+	}
+	groups := map[string]*Row{}
+	days := map[string]*Row{}
+	turns := map[string]bool{}
+	group := func(m map[string]*Row, id string) *Row {
+		if m[id] == nil {
+			m[id] = &Row{ID: id}
+		}
+		return m[id]
+	}
+	detail := name == "get_session" || name == "get_turn"
+	for _, e := range l.Events {
+		c := l.Sessions[e.Thread]
+		turn := e.Turn
+		if detail && e.Thread != a.Thread {
+			if !a.Children {
+				continue
+			}
+			visited := map[string]bool{}
+			parent := c.Parent
+			for parent != "" && parent != a.Thread && !visited[parent] {
+				visited[parent] = true
+				parent = l.Sessions[parent].Parent
+			}
+			if parent != a.Thread {
+				continue
+			}
+			// Attribute a descendant's work to the originating turn.
+			turn = e.RootTurn
+		}
+		if name == "get_turn" && turn != a.Turn {
+			continue
+		}
+		if a.Project != "" && c.Project != a.Project || a.Model != "" && e.Model != a.Model {
+			continue
+		}
+		t, _ := time.Parse(time.RFC3339Nano, e.Time)
+		day := t.In(loc).Format("2006-01-02")
+		if a.From != "" && day < a.From || a.To != "" && day > a.To {
+			continue
+		}
+		id := e.Thread
+		if detail {
+			id = turn
+		}
+		row := group(groups, id)
+		row.Project = c.Project
+		if e.Model != "" {
+			row.Model = e.Model
+		}
+		row.Time = e.Time
+		row.add(e)
+		r.Summary.add(e)
+		if turn != "" && (!detail || e.Thread == a.Thread) && e.Kind != "session" {
+			key := e.Thread + "|" + turn
+			if !turns[key] {
+				turns[key] = true
+				r.Summary.Turns++
+				row.Turns++
+			}
+		}
+		if e.Kind == "response" || e.Kind == "residual" || e.Kind == "opening" {
+			group(days, day).add(e)
+		}
+		if detail {
+			switch e.Kind {
+			case "response":
+				if name == "get_turn" {
+					r.Events = append(r.Events, e)
+				}
+				if e.Thread == a.Thread {
+					r.InputDelta = nil
+					prev := r.Latest
+					// Only compare consecutive samples that share a model and window.
+					if prev != nil && !r.AfterCompaction && prev.Model == e.Model && prev.Window != nil && e.Window != nil && *prev.Window == *e.Window && prev.Usage.Input != nil && e.Usage.Input != nil {
+						delta := *e.Usage.Input - *prev.Usage.Input
+						r.InputDelta = &delta
+					}
+					r.AfterCompaction = false
+					sample := e
+					r.Latest = &sample
+					r.Trend = append(r.Trend, e)
+				}
+			case "compaction":
+				if e.Thread == a.Thread {
+					r.AfterCompaction = true
+					r.Trend = append(r.Trend, e)
+				}
+			case "snapshot", "window":
+				if r.Latest != nil && e.Thread == a.Thread && e.Turn == r.Latest.Turn && e.Model == r.Latest.Model && e.Window != nil {
+					r.Latest.Window = e.Window
+				}
+			}
+		}
+	}
+	for _, v := range groups {
+		if detail && v.ID == "" && v.Total == 0 {
+			continue
+		}
+		r.Rows = append(r.Rows, *v)
+	}
+	sort.Slice(r.Rows, func(i, j int) bool {
+		x, y := r.Rows[i], r.Rows[j]
+		if !detail && x.Total != y.Total {
+			return x.Total > y.Total
+		}
+		if x.Time != y.Time {
+			return x.Time > y.Time
+		}
+		return x.ID < y.ID
+	})
+	for _, v := range days {
+		r.Days = append(r.Days, *v)
+	}
+	sort.Slice(r.Days, func(i, j int) bool { return r.Days[i].ID < r.Days[j].ID })
+	if name == "get_turn" {
+		r.Events, r.Next = page(r.Events, a)
+	} else {
+		r.Rows, r.Next = page(r.Rows, a)
+	}
+	return nil
+}
+func (s *Index) query(ctx context.Context, name string, a Args) (Result, error) {
+	var r Result
+	s.mu.RLock()
+	r.State = s.state
+	s.mu.RUnlock()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return r, err
+	}
+	defer tx.Rollback()
+	if err = tx.QueryRow("SELECT revision,updated FROM version").Scan(&r.Revision, &r.Updated); err != nil {
+		return r, err
+	}
+	if name == "get_status" {
+		return r, nil
+	}
+	// Reuse the reconciled ledger only for the revision read by this transaction.
+	s.mu.RLock()
+	cached, revision := s.ledger, s.ledgerRevision
+	s.mu.RUnlock()
+	if cached != nil && revision == r.Revision {
+		tx.Rollback()
+		r.Issues = cached.Issues
+		err = summarize(*cached, name, a, &r)
+		return r, err
+	}
+	rows, err := tx.Query("SELECT event FROM events ORDER BY k,pos")
+	if err != nil {
+		return r, err
+	}
+	defer rows.Close()
+	var events []Event
+	for rows.Next() {
+		var b []byte
+		var e Event
+		if err = rows.Scan(&b); err != nil {
+			return r, err
+		}
+		if err = json.Unmarshal(b, &e); err != nil {
+			return r, err
+		}
+		events = append(events, e)
+	}
+	if err = rows.Err(); err != nil {
+		return r, err
+	}
+	l := reconcile(events)
+	s.mu.Lock()
+	s.ledger = &l
+	s.ledgerRevision = r.Revision
+	s.mu.Unlock()
+	r.Issues = l.Issues
+	err = summarize(l, name, a, &r)
+	return r, err
+}
