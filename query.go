@@ -50,10 +50,11 @@ func (c *Counts) add(e Event) {
 		c.Output += *e.Usage.Output
 	}
 	// The hit-rate numerator and denominator must describe the same responses.
-	if e.Usage.Cached != nil && e.Usage.Input != nil && *e.Usage.Cached <= *e.Usage.Input {
+	input := tokenCount(e.Usage.Input)
+	if cached := tokenSubset(e.Usage.Cached, input); input != nil && cached != nil {
 		c.Covered++
-		c.CoveredInput += *e.Usage.Input
-		c.Cached += *e.Usage.Cached
+		c.CoveredInput += *input
+		c.Cached += *cached
 	}
 }
 
@@ -202,6 +203,10 @@ type Row struct {
 	Title                    string `json:",omitempty"`
 	Counts
 }
+type Day struct {
+	Row
+	Breakdown *UsageBreakdown `json:",omitempty"`
+}
 type Result struct {
 	Revision        int64
 	TitlesRevision  int64
@@ -209,7 +214,8 @@ type Result struct {
 	Updated, State  string
 	Issues          int
 	Summary         Counts
-	Rows, Days      []Row
+	Rows            []Row
+	Days            []Day
 	Events, Trend   []Event
 	Latest          *Event
 	InputDelta      *int64
@@ -243,7 +249,7 @@ func summarize(l Ledger, titles map[string]string, name string, a Args, r *Resul
 		return fmt.Errorf("session not indexed")
 	}
 	groups := map[string]*Row{}
-	days := map[string]*Row{}
+	days := map[string]*Day{}
 	turns := map[string]bool{}
 	group := func(m map[string]*Row, id string) *Row {
 		if m[id] == nil {
@@ -303,7 +309,18 @@ func summarize(l Ledger, titles map[string]string, name string, a Args, r *Resul
 			}
 		}
 		if e.Kind == "response" || e.Kind == "residual" || e.Kind == "opening" {
-			group(days, day).add(e)
+			entry := days[day]
+			if entry == nil {
+				entry = &Day{Row: Row{ID: day}}
+				if name == "get_overview" {
+					entry.Breakdown = &UsageBreakdown{}
+				}
+				days[day] = entry
+			}
+			entry.Counts.add(e)
+			if entry.Breakdown != nil {
+				entry.Breakdown.add(e)
+			}
 		}
 		if detail {
 			switch e.Kind {

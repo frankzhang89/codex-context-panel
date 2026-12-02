@@ -46,7 +46,7 @@ func serve(ctx context.Context) error {
 	done := make(chan struct{})
 	go func() { s.run(ctx); close(done) }()
 	defer func() { cancel(); <-done }()
-	srv := mcp.NewServer(&mcp.Implementation{Name: "codex-context-panel", Version: "0.1.2"}, nil)
+	srv := mcp.NewServer(&mcp.Implementation{Name: "codex-context-panel", Version: "0.1.3"}, nil)
 	for _, entry := range []string{"global", "thread"} {
 		resource := uri
 		html := dashboard
@@ -59,7 +59,11 @@ func serve(ctx context.Context) error {
 			return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{URI: resource, MIMEType: mime, Text: html}}}, nil
 		})
 		meta := mcp.Meta{"ui": map[string]any{"resourceUri": resource}, "openai/ui": map[string]any{"entrypoints": []any{map[string]string{"type": entry}}}}
-		mcp.AddTool(srv, &mcp.Tool{Name: "open_" + entry + "_panel", Description: "Open Codex Context Monitor", Meta: meta, Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}}, func(ctx context.Context, _ *mcp.CallToolRequest, a Args) (*mcp.CallToolResult, Result, error) {
+		tool := &mcp.Tool{Name: "open_" + entry + "_panel", Description: "Open Codex Context Monitor", Meta: meta, Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}}
+		if entry == "global" {
+			tool.Title = "Content meter"
+		}
+		mcp.AddTool(srv, tool, func(ctx context.Context, _ *mcp.CallToolRequest, a Args) (*mcp.CallToolResult, Result, error) {
 			r, err := s.query(ctx, "get_status", a)
 			return nil, r, err
 		})

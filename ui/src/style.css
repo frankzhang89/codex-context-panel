@@ -19,6 +19,7 @@ main {
   padding: clamp(12px, 3vw, 32px);
 }
 header,
+.panel-controls,
 nav,
 .stats,
 .filters,
@@ -30,6 +31,11 @@ nav,
 }
 header {
   justify-content: space-between;
+}
+.panel-controls {
+  margin-inline-start: auto;
+  justify-content: flex-end;
+  align-items: end;
 }
 h1 {
   font-size: 20px;
@@ -67,7 +73,8 @@ nav button[aria-pressed="true"] {
   align-items: end;
   margin-bottom: 16px;
 }
-.filters label {
+.filters label,
+.panel-controls label {
   display: grid;
   gap: 3px;
   max-width: 100%;
@@ -120,6 +127,33 @@ aside {
 }
 .chart {
   height: 195px;
+}
+.usage-tooltip {
+  font-size: 12px;
+  line-height: 15px;
+}
+.usage-tooltip > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 18px;
+  font-variant-numeric: tabular-nums;
+}
+.usage-tooltip-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.usage-tooltip-swatch {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 2px;
+}
+.usage-tooltip > em {
+  display: block;
+}
+.usage-tooltip-detail {
+  padding-inline-start: 10px;
 }
 .row {
   display: grid;

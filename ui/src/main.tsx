@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useRef, useCallback } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "@modelcontextprotocol/ext-apps";
 import * as echarts from "echarts/core";
@@ -9,6 +9,7 @@ import {
   MarkLineComponent,
 } from "echarts/components";
 import { CanvasRenderer } from "echarts/renderers";
+import { formatTokens, tokenUnits, type TokenUnit } from "./token-format";
 import "./style.css";
 
 echarts.use([
@@ -18,7 +19,7 @@ echarts.use([
   MarkLineComponent,
   CanvasRenderer,
 ]);
-const bridge = new App({ name: "codex-context-panel", version: "0.1.2" }, {});
+const bridge = new App({ name: "codex-context-panel", version: "0.1.3" }, {});
 const connected = bridge.connect();
 connected.catch(() => {});
 type Params = Record<string, string | number | boolean>;
@@ -41,6 +42,32 @@ type Row = Counts & {
   Title?: string;
   Model: string;
   Time: string;
+};
+type UsageBreakdown = {
+  Input?: number;
+  Cached?: number;
+  Uncached?: number;
+  Output?: number;
+  Thinking?: number;
+  Response?: number;
+  Partial?: boolean;
+};
+type Day = Row & { Breakdown?: UsageBreakdown };
+type UsageColumn = {
+  label: string;
+  total?: number;
+  breakdown?: UsageBreakdown;
+  cacheHitRate: string;
+  partialCacheCoverage?: boolean;
+};
+const tokenColors = {
+  total: "#64748b",
+  input: "#5498f5",
+  cached: "#56d6a5",
+  uncached: "#f77796",
+  output: "#ae87ee",
+  unknown: "#9ca3af",
+  hitRate: "#21875b",
 };
 type Sample = {
   ID: string;
@@ -74,7 +101,7 @@ type Result = {
   Latest?: Sample;
   Summary: Counts;
   Rows: Row[] | null;
-  Days: Row[] | null;
+  Days: Day[] | null;
   Trend: Sample[] | null;
   Events: Sample[] | null;
   Next: number;
@@ -94,6 +121,90 @@ const percent = (a?: number, b?: number) =>
     : ((100 * a) / b).toLocaleString("en", { maximumFractionDigits: 2 }) +
       "%";
 const clock = (s?: string) => (s ? new Date(s).toLocaleString("en") : "—");
+
+function tokenCount(n?: number, total?: number): number | undefined {
+  return n != null && Number.isInteger(n) && n >= 0 && (total == null || n <= total)
+    ? n
+    : undefined;
+}
+
+function requestBreakdown(u: Sample["Usage"]): UsageBreakdown {
+  const input = tokenCount(u.input_tokens);
+  const output = tokenCount(u.output_tokens);
+  const cached = tokenCount(u.cached_input_tokens, input);
+  const thinking = tokenCount(u.reasoning_output_tokens, output);
+  return {
+    Input: input,
+    Cached: cached,
+    Uncached: input != null && cached != null ? input - cached : undefined,
+    Output: output,
+    Thinking: thinking,
+    Response: output != null && thinking != null ? output - thinking : undefined,
+  };
+}
+
+function usageSegments(column: UsageColumn | null) {
+  const cached = column?.breakdown?.Cached ?? null;
+  const uncached = column?.breakdown?.Uncached ?? null;
+  const output = column?.breakdown?.Output ?? null;
+  const known = (cached ?? 0) + (uncached ?? 0) + (output ?? 0);
+  const total = column?.total;
+  if (total != null && known > total) {
+    return { cached: null, uncached: null, output: null, unknown: total, inconsistent: true };
+  }
+  return {
+    cached,
+    uncached,
+    output,
+    unknown: total != null && total > known ? total - known : null,
+    inconsistent: false,
+  };
+}
+
+function usageTooltip(column: UsageColumn, incomplete: boolean, unit: TokenUnit) {
+  const usage = column.breakdown ?? {};
+  const tokens = (value?: number) => formatTokens(value, unit);
+  const content = document.createElement("div");
+  content.className = "usage-tooltip";
+  const heading = document.createElement("strong");
+  heading.textContent = column.label;
+  content.append(heading);
+  const rows = [
+    ["Total tokens", tokens(column.total), tokenColors.total],
+    ["Input", tokens(usage.Input), tokenColors.input],
+    ["Cached input", tokens(usage.Cached), tokenColors.cached, true],
+    ["Uncached input", tokens(usage.Uncached), tokenColors.uncached, true],
+    ["Output", tokens(usage.Output), tokenColors.output],
+    ["Thinking", tokens(usage.Thinking), tokenColors.output, true],
+    ["Response", tokens(usage.Response), tokenColors.output, true],
+    ["Cache hit rate", column.cacheHitRate, tokenColors.hitRate],
+  ] as const;
+  for (const [name, value, color, indent] of rows) {
+    const row = document.createElement("div");
+    const field = document.createElement("span");
+    field.className = indent ? "usage-tooltip-label usage-tooltip-detail" : "usage-tooltip-label";
+    const swatch = document.createElement("span");
+    swatch.className = "usage-tooltip-swatch";
+    swatch.style.backgroundColor = color;
+    swatch.setAttribute("aria-hidden", "true");
+    field.append(swatch, name);
+    const count = document.createElement("span");
+    count.textContent = value;
+    row.append(field, count);
+    content.append(row);
+  }
+  const notices = [
+    incomplete && "Some usage lacks a breakdown.",
+    column.partialCacheCoverage && column.cacheHitRate !== "—" && "Cache hit rate uses recorded inputs.",
+  ].filter(Boolean);
+  for (const message of notices) {
+    const notice = document.createElement("em");
+    notice.textContent = String(message);
+    content.append(notice);
+  }
+  return content;
+}
+
 function useRead(
   name: string,
   args: Params,
@@ -124,10 +235,12 @@ function Chart({
   result,
   detail,
   select,
+  unit,
 }: {
   result: Result;
   detail: boolean;
   select: (turn: string) => void;
+  unit: TokenUnit;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -135,51 +248,83 @@ function Chart({
     const chart = echarts.init(ref.current);
     const samples = result.Trend ?? [];
     const days = result.Days ?? [];
-    const u = samples.map((v) => v.Usage);
+    const columns: (UsageColumn | null)[] = detail
+      ? samples.map((sample, index) => {
+          if (sample.Kind === "compaction") return null;
+          const breakdown = requestBreakdown(sample.Usage);
+          const { Input, Output, Cached } = breakdown;
+          const total = tokenCount(sample.Usage.total_tokens)
+            ?? (Input != null && Output != null ? Input + Output : undefined);
+          return {
+            label: `Request ${index + 1}`,
+            total,
+            breakdown,
+            cacheHitRate: percent(Cached, Input),
+          };
+        })
+      : days.map((day) => ({
+          label: day.ID,
+          total: tokenCount(day.Total),
+          breakdown: day.Breakdown,
+          cacheHitRate: percent(tokenCount(day.Cached, day.CoveredInput), tokenCount(day.CoveredInput)),
+          partialCacheCoverage: day.Covered < day.Responses || day.Opening > 0 || day.Unassigned > 0,
+        }));
     const labels = detail
       ? samples.map((_, i) => String(i + 1))
       : days.map((v) => v.ID);
-    const series = detail
-      ? [
-          {
-            name: "Cache reads",
-            stack: "input",
-            data: u.map((x) => x.cached_input_tokens ?? null),
-          },
-          {
-            name: "Uncached input",
-            stack: "input",
-            data: u.map((x) =>
-              x.input_tokens != null && x.cached_input_tokens != null
-                ? x.input_tokens - x.cached_input_tokens
-                : null,
-            ),
-          },
-          {
-            name: "Output",
-            data: u.map((x) => x.output_tokens ?? null),
-            markLine: {
-              symbol: "none",
-              data: samples.flatMap((v, i) =>
-                v.Kind === "compaction"
-                  ? [{ xAxis: i, name: "Compaction", label: { formatter: "Compaction" } }]
-                  : [],
-              ),
-            },
-          },
-        ]
-      : [{ name: "Tokens", data: days.map((v) => v.Total) }];
+    const segments = columns.map(usageSegments);
+    const categories = [
+      ["cached", "Cached input"],
+      ["uncached", "Uncached input"],
+      ["output", "Output"],
+      ["unknown", "Unclassified"],
+    ] as const;
+    const series = categories.map(([key, name]) => ({
+      name,
+      type: "bar",
+      stack: "tokens",
+      barMaxWidth: 28,
+      itemStyle: { color: tokenColors[key] },
+      data: segments.map((segment) => segment[key]),
+      markLine: detail && key === "output" ? {
+        symbol: "none",
+        lineStyle: { color: tokenColors.total },
+        data: samples.flatMap((sample, index) =>
+          sample.Kind === "compaction"
+            ? [{ xAxis: index, name: "Compaction", label: { formatter: "Compaction" } }]
+            : [],
+        ),
+      } : undefined,
+    }));
     chart.setOption({
-      color: ["#07857c", "#79bdb6", "#b78143"],
-      tooltip: { trigger: "axis", renderMode: "richText" },
+      tooltip: {
+        trigger: "axis",
+        renderMode: "html",
+        confine: true,
+        padding: [6, 10],
+        formatter: (points: { dataIndex: number }[]) => {
+          const index = points[0]?.dataIndex;
+          if (index == null) return "";
+          const column = columns[index];
+          if (!column) return samples[index]?.Kind === "compaction" ? "Compaction" : "";
+          const segment = segments[index];
+          const incomplete = !!column.breakdown?.Partial || segment.inconsistent || segment.unknown != null;
+          return usageTooltip(column, incomplete, unit);
+        },
+      },
       grid: { left: 58, right: 18, top: 20, bottom: 32 },
       xAxis: { type: "category", data: labels },
-      yAxis: { type: "value", splitNumber: 3 },
-      series: series.map((x) => ({ ...x, type: "bar", barMaxWidth: 28 })),
+      yAxis: {
+        type: "value",
+        splitNumber: 3,
+        minInterval: 1,
+        axisLabel: { formatter: (value: number) => formatTokens(value, unit) },
+      },
+      series,
     });
     chart.on("click", (p) => {
       const s = samples[p.dataIndex];
-      if (detail && s?.Turn) select(s.Turn);
+      if (detail && p.componentType === "series" && s?.Turn) select(s.Turn);
     });
     const observer = new ResizeObserver(() => chart.resize());
     observer.observe(ref.current);
@@ -187,7 +332,7 @@ function Chart({
       observer.disconnect();
       chart.dispose();
     };
-  }, [result, detail, select]);
+  }, [result, detail, select, unit]);
   return (
     <div
       className="chart"
@@ -219,11 +364,13 @@ function Responses({
   turn,
   childrenOn,
   version,
+  unit,
 }: {
   thread: string;
   turn: string;
   childrenOn: boolean;
   version: string;
+  unit: TokenUnit;
 }) {
   const [cursor, set] = useState(0);
   const { value, error } = useRead(
@@ -231,6 +378,7 @@ function Responses({
     { thread, turn, children: childrenOn, cursor },
     version,
   );
+  const tokens = (value?: number) => formatTokens(value, unit);
   return (
     <section>
       {error ??
@@ -244,17 +392,17 @@ function Responses({
                   {clock(e.Time)} · {e.Source}
                 </small>
                 <p>
-                  Input {num(e.Usage.input_tokens)} · Cache reads{" "}
-                  {num(e.Usage.cached_input_tokens)} · Cache writes{" "}
-                  {num(e.Usage.cache_write_input_tokens)} · Uncached input{" "}
-                  {num(
+                  Input {tokens(e.Usage.input_tokens)} · Cache reads{" "}
+                  {tokens(e.Usage.cached_input_tokens)} · Cache writes{" "}
+                  {tokens(e.Usage.cache_write_input_tokens)} · Uncached input{" "}
+                  {tokens(
                     e.Usage.input_tokens != null &&
                       e.Usage.cached_input_tokens != null
                       ? e.Usage.input_tokens - e.Usage.cached_input_tokens
                       : undefined,
                   )}
-                  {" · Output "}{num(e.Usage.output_tokens)} · Reasoning{" "}
-                  {num(e.Usage.reasoning_output_tokens)}
+                  {" · Output "}{tokens(e.Usage.output_tokens)} · Reasoning{" "}
+                  {tokens(e.Usage.reasoning_output_tokens)}
                 </p>
               </article>
             ))
@@ -269,6 +417,30 @@ const states: Record<string, string> = {
   permission: "Access denied. Check read permissions for the log directory.",
   partial: "Some logs could not be read. Check the log source and refresh.",
 };
+const refreshIntervals = { "1s": 1000, "5s": 5000, "10s": 10000, Off: 0 } as const;
+type PanelPreferences = {
+  interval: keyof typeof refreshIntervals;
+  unit: TokenUnit;
+};
+const defaultPreferences: PanelPreferences = { interval: "1s", unit: "Exact" };
+const preferencesKey = "codex-context-panel.preferences";
+
+function readPreferences(): PanelPreferences {
+  try {
+    const saved: Partial<PanelPreferences> | null = JSON.parse(
+      localStorage.getItem(preferencesKey) ?? "null",
+    );
+    return {
+      interval: saved?.interval && Object.hasOwn(refreshIntervals, saved.interval)
+        ? saved.interval : defaultPreferences.interval,
+      unit: saved?.unit && tokenUnits.includes(saved.unit)
+        ? saved.unit : defaultPreferences.unit,
+    };
+  } catch {
+    return defaultPreferences;
+  }
+}
+
 function Panel() {
   const [detail, view] = useState(document.body.dataset.view === "thread"),
     [thread, choose] = useState(""),
@@ -286,34 +458,55 @@ function Panel() {
   const [status, setStatus] = useState<Result>(),
     [stale, mark] = useState(false),
     [refresh, bump] = useState(0);
+  const [preferences, setPreferences] = useState(readPreferences);
+  const { interval, unit } = preferences;
+  const tokens = (value?: number) => formatTokens(value, unit);
   useEffect(() => {
-    let active = true,
-      busy = false;
-    // Poll the inexpensive status tool while visible. A new revision triggers the data queries.
-    async function poll() {
-      if (document.hidden || busy) return;
-      busy = true;
-      try {
-        const s = await read("get_status");
-        if (active) {
+    try {
+      localStorage.setItem(preferencesKey, JSON.stringify(preferences));
+    } catch {
+      // Some MCP hosts isolate the panel from browser storage.
+    }
+  }, [preferences]);
+
+  const statusRequest = useRef<Promise<Result> | null>(null);
+  const readStatus = useCallback(() => {
+    const request = read("get_status");
+    statusRequest.current = request;
+    const release = () => {
+      if (statusRequest.current === request) statusRequest.current = null;
+    };
+    void request.then(
+      (s) => {
+        if (statusRequest.current === request) {
           setStatus(s);
           mark(false);
         }
-      } catch {
-        if (active) mark(true);
-      } finally {
-        busy = false;
-      }
+      },
+      () => {
+        if (statusRequest.current === request) mark(true);
+      },
+    ).finally(release);
+    return release;
+  }, []);
+
+  // Initial and manual refreshes work independently of the automatic schedule.
+  useEffect(() => readStatus(), [refresh, readStatus]);
+  useEffect(() => {
+    const delay = refreshIntervals[interval];
+    if (!delay) return;
+    let cancelPoll: (() => void) | undefined;
+    function poll() {
+      if (!document.hidden && !statusRequest.current) cancelPoll = readStatus();
     }
-    poll();
-    const timer = setInterval(poll, 1000);
+    const timer = setInterval(poll, delay);
     document.addEventListener("visibilitychange", poll);
     return () => {
-      active = false;
       clearInterval(timer);
       document.removeEventListener("visibilitychange", poll);
+      cancelPoll?.();
     };
-  }, [refresh]);
+  }, [interval, readStatus]);
   const version = [status?.Revision, status?.TitlesRevision, status?.State, refresh].join("-");
   const listing = useRead(
     detail ? "list_sessions" : "",
@@ -338,7 +531,29 @@ function Panel() {
     <main>
       <header>
         <h1>Codex Context Monitor</h1>
-        <button onClick={() => bump(refresh + 1)}>Refresh</button>
+        <div className="panel-controls">
+          <label>
+            Auto refresh
+            <select value={interval} onChange={(e) => {
+              const next = e.target.value as PanelPreferences["interval"];
+              setPreferences((current) => ({ ...current, interval: next }));
+            }}>
+              {Object.keys(refreshIntervals).map((option) => (
+                <option key={option}>{option}</option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Token unit
+            <select value={unit} onChange={(e) => {
+              const next = e.target.value as TokenUnit;
+              setPreferences((current) => ({ ...current, unit: next }));
+            }}>
+              {tokenUnits.map((option) => <option key={option}>{option}</option>)}
+            </select>
+          </label>
+          <button onClick={() => bump((value) => value + 1)}>Refresh</button>
+        </div>
       </header>
       <nav>
         {["Overview", "Current session"].map((n, i) => (
@@ -420,24 +635,24 @@ function Panel() {
           <div className="hero">
             <small>{detail ? "Latest request input" : "Total usage"}</small>
             <strong>
-              {num(detail ? last?.Usage.input_tokens : s.Total)} <em>tokens</em>
+              {tokens(detail ? last?.Usage.input_tokens : s.Total)} <em>tokens</em>
             </strong>
             {detail && (
               <span>
-                Effective window {num(last?.Window)} · Estimated context usage{" "}
+                Effective window {tokens(last?.Window)} · Estimated context usage{" "}
                 {percent(last?.Usage.input_tokens, last?.Window)} · Sampled{" "}
                 {clock(last?.Time)}
                 {value.AfterCompaction && " · Waiting for a sample after compaction"}
                 <small>
-                  Cache reads {num(last?.Usage.cached_input_tokens)} · Context
-                  change {num(value.InputDelta)}
+                  Cache reads {tokens(last?.Usage.cached_input_tokens)} · Context
+                  change {tokens(value.InputDelta)}
                 </small>
               </span>
             )}
           </div>
           <div className="stats">
             {Object.entries({
-              "Total tokens": num(s.Total),
+              "Total tokens": tokens(s.Total),
               "User turns": num(s.Turns),
               "Recorded responses": num(s.Responses),
               "Tool calls": num(s.Tools),
@@ -455,13 +670,13 @@ function Panel() {
             s.Unassigned > 0) && (
             <aside>
               Partial data · Cache field coverage {s.Covered}/{s.Responses} · Opening balance{" "}
-              {num(s.Opening)} · Unassigned {num(s.Unassigned)} · Issues{" "}
+              {tokens(s.Opening)} · Unassigned {tokens(s.Unassigned)} · Issues{" "}
               {value.Issues}
             </aside>
           )}
           <h2>{detail ? "Context usage over time" : "Daily usage"}</h2>
-          {detail && <small>Input is split into cache reads and uncached tokens. Output is shown separately.</small>}
-          <Chart result={value} detail={detail} select={expand} />
+          {detail && <small>Each bar shows cached input, uncached input, and output for one request.</small>}
+          <Chart result={value} detail={detail} select={expand} unit={unit} />
           <h2>{detail ? "Usage by turn" : "Sessions by usage"}</h2>
           <div className="row heading">
             <span>{detail ? "Turn" : "Project / Session"}</span>
@@ -484,7 +699,7 @@ function Panel() {
                     : sessionLabel(r)}
                 </span>
                 <span>{num(r.Responses)}</span>
-                <b>{num(r.Total)}</b>
+                <b>{tokens(r.Total)}</b>
               </button>
               {detail && turn !== "" && turn === r.ID && (
                 <Responses
@@ -492,6 +707,7 @@ function Panel() {
                   turn={turn}
                   childrenOn={childrenOn}
                   version={version}
+                  unit={unit}
                 />
               )}
             </React.Fragment>

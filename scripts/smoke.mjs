@@ -54,7 +54,7 @@ async function probe(append) {
   async function waitTotal(n) {
     for (let i = 0; i < 100; i++) {
       const r = await tool("get_overview");
-      if (r.Summary.Total === n) return;
+      if (r.Summary.Total === n) return r;
       await new Promise((r) => setTimeout(r, 50));
     }
     throw Error("timed out waiting for " + n);
@@ -71,14 +71,31 @@ async function probe(append) {
     );
     const tools = await rpc("tools/list", {});
     assert.equal(tools.tools.length, 7);
+    assert.equal(tools.tools.find((tool) => tool.name === "open_global_panel")?.title, "Content meter");
+    assert.equal(tools.tools.find((tool) => tool.name === "open_thread_panel")?.title, undefined);
     const html = await rpc("resources/read", {
       uri: "ui://codex-context-panel/dashboard",
     });
     assert(html.contents[0].text.includes("Codex Context Monitor"));
-    await waitTotal(append ? 4950 : 4951);
+    const overview = await waitTotal(append ? 4950 : 4951);
     if (append) {
+      assert.equal(overview.Days.length, 1);
+      assert.equal(overview.Days[0].Total, 4950);
+      assert.equal(overview.Days[0].Cached, 3000);
+      assert.equal(overview.Days[0].CoveredInput, 4500);
+      assert.equal(overview.Days[0].Covered, 3);
+      assert.deepEqual(overview.Days[0].Breakdown, {
+        Input: 4500,
+        Cached: 3000,
+        Uncached: 1500,
+        Output: 450,
+        Thinking: 170,
+        Response: 280,
+        Partial: false,
+      });
       const session = await tool("get_session", { thread: "sample" });
       assert.equal(session.Latest.Usage.input_tokens, 1500);
+      assert.equal(session.Trend.at(-1).Usage.reasoning_output_tokens, 50);
       assert.equal(
         (await tool("get_turn", { thread: "sample", turn: "T1" })).Events
           .length,
@@ -95,7 +112,12 @@ async function probe(append) {
         },
       };
       await appendFile(log, JSON.stringify(event) + "\n");
-      await waitTotal(4951);
+      const updated = await waitTotal(4951);
+      assert.equal(updated.Days[0].Breakdown.Partial, true);
+      assert.equal(updated.Days[0].Breakdown.Uncached, 1500);
+      assert.equal(updated.Days[0].CoveredInput, 4500);
+      assert.equal(updated.Days[0].Covered, 3);
+      assert.equal(updated.Days[0].Responses, 4);
     }
   } finally {
     clearTimeout(timeout);

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -197,5 +198,72 @@ func TestOpening(t *testing.T) {
 	summarize(reconcile(events), nil, "get_overview", Args{}, &r)
 	if r.Summary.Opening != 100 || r.Summary.Unassigned != 60 || r.Summary.Total != 160 {
 		t.Fatal(r.Summary)
+	}
+}
+
+func TestCacheHitRateCountsOnlyValidPairs(t *testing.T) {
+	count := func(n int64) *int64 { return &n }
+	var counts Counts
+	for _, usage := range []Usage{
+		{Input: count(100), Cached: count(75)},
+		{Input: count(50), Cached: count(0)},
+		{Input: count(100)},
+		{Cached: count(50)},
+		{Input: count(100), Cached: count(-1)},
+		{Input: count(-1), Cached: count(-1)},
+		{Input: count(100), Cached: count(101)},
+	} {
+		counts.add(Event{Kind: "response", Usage: usage})
+	}
+	if counts.Cached != 75 || counts.CoveredInput != 150 || counts.Covered != 2 || counts.Responses != 7 {
+		t.Fatalf("unexpected cache coverage: %+v", counts)
+	}
+}
+
+func TestDailyUsageBreakdown(t *testing.T) {
+	count := func(n int64) *int64 { return &n }
+	thread := Context{Thread: "sample"}
+	complete := Event{Context: thread, Kind: "response", ID: "first", Time: "2026-01-01T20:00:00Z", Usage: Usage{
+		Input: count(100), Cached: count(75), Output: count(20), Reason: count(0), Total: count(120),
+	}}
+	incomplete := Event{Context: thread, Kind: "response", ID: "second", Time: "2026-01-02T01:00:00Z", Usage: Usage{
+		Input: count(30), Cached: count(31), Output: count(10), Total: count(40),
+	}}
+	legacy := Event{Context: Context{Thread: "legacy"}, Kind: "snapshot", Time: "2026-01-02T02:00:00Z", Usage: Usage{Total: count(90)}}
+	ledger := reconcile([]Event{complete, complete, incomplete, legacy})
+	for _, tc := range []struct {
+		name    string
+		args    Args
+		want    int64
+		details UsageBreakdown
+	}{
+		{"complete", Args{To: "2026-01-01"}, 120, UsageBreakdown{
+			Input: count(100), Cached: count(75), Uncached: count(25), Output: count(20), Thinking: count(0), Response: count(20),
+		}},
+		{"incomplete", Args{From: "2026-01-02"}, 130, UsageBreakdown{
+			Input: count(30), Output: count(10), Partial: true,
+		}},
+		{"combined", Args{Zone: "Asia/Shanghai"}, 250, UsageBreakdown{
+			Input: count(130), Cached: count(75), Uncached: count(25), Output: count(30), Thinking: count(0), Response: count(20), Partial: true,
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var r Result
+			if err := summarize(ledger, nil, "get_overview", tc.args, &r); err != nil {
+				t.Fatal(err)
+			}
+			if len(r.Days) != 1 || r.Days[0].Total != tc.want || !reflect.DeepEqual(r.Days[0].Breakdown, &tc.details) {
+				got, _ := json.Marshal(r.Days)
+				want, _ := json.Marshal(tc.details)
+				t.Fatalf("got %s; want total %d and breakdown %s", got, tc.want, want)
+			}
+		})
+	}
+	var r Result
+	if err := summarize(reconcile([]Event{legacy}), nil, "get_overview", Args{}, &r); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Days) != 1 || r.Days[0].Total != 90 || !reflect.DeepEqual(r.Days[0].Breakdown, &UsageBreakdown{Partial: true}) {
+		t.Fatalf("unexpected legacy breakdown: %+v", r.Days)
 	}
 }
