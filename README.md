@@ -12,13 +12,14 @@ Codex Context Monitor tracks token usage from local Codex session logs. The Over
    codex plugin add codex-context-panel@context-panel-local
    ```
 
-3. Open Codex Context Monitor in a desktop host that supports MCP Apps. Both entry points offer Overview and Current session. In Current session, choose a session manually. You can distinguish sessions in the same project by thread ID. If the host has yet to refresh its plugin list, check a new chat.
+3. Open Codex Context Monitor in a desktop host that supports MCP Apps. Both entry points offer Overview and Current session. The session ranking and picker show the chat title when available and use the thread ID otherwise. Hover over a ranking row's label to see its thread ID. In Current session, choose a session manually. If the host has yet to refresh its plugin list, check a new chat.
 
 To update, close the panel, extract the new version into the same marketplace directory, and run the plugin install command again. The index lives separately from the installation cache. To uninstall, run `codex plugin remove codex-context-panel@context-panel-local`. You can rebuild the index from the original JSONL files after uninstalling.
 
 ## Data sources and metrics
 
 - The plugin uses `CODEX_CONTEXT_LOG_ROOT` first, then `CODEX_HOME`, then `.codex` in your home directory. It scans `sessions` and `archived_sessions` under that root. Set the log source in the host process environment.
+- The plugin reads chat titles from `session_index.jsonl` in the same log root and keeps them in memory.
 - The SQLite index lives at `codex-context-panel/usage.sqlite` under your system's user cache directory. Set `CODEX_CONTEXT_DATA` to use a separate index directory. The plugin detects appends with fsnotify and rescans every 30 seconds. It commits events and the last complete line's position in the same transaction.
 - Latest request input is a single sample. Estimated context usage uses the effective window for that sample. A missing window displays as `—`. The cache hit rate is weighted by input tokens across responses that report both input and cached counts.
 - Recorded responses are counted once per unique response. Older logs that only contain cumulative totals show an opening balance and unassigned usage separately. Select **Include linked subagents** to count records with an explicit parent-child relationship.

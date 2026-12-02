@@ -55,6 +55,62 @@ func TestPrivateBodyNeverLeavesCollector(t *testing.T) {
 	}
 }
 
+func TestSessionTitlesRefreshWithoutUsageChanges(t *testing.T) {
+	s, err := openIndex(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.db.Close()
+	if err = s.ingest("testdata/rollout-responses.jsonl"); err != nil {
+		t.Fatal(err)
+	}
+	query := func(name string) Result {
+		t.Helper()
+		result, err := s.query(context.Background(), name, Args{Thread: "sample"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	before := query("get_overview")
+	if len(before.Rows) != 1 || before.Rows[0].Title != "" || before.Rows[0].ID != "sample" {
+		t.Fatalf("unexpected row with no title index: %+v", before.Rows)
+	}
+	path := filepath.Join(s.root, "session_index.jsonl")
+	write := func(lines string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(lines), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	initial := `{"id":"sample","thread_name":"初始标题"}` + "\n"
+	write(initial)
+	first := query("get_status")
+	if first.Revision != before.Revision || first.TitlesRevision == before.TitlesRevision {
+		t.Fatalf("unexpected revisions after loading titles: %+v", first)
+	}
+	write(initial + "malformed\n" + `{"id":"sample","thread_name":"检查工单查询"}` + "\n")
+	rename := query("get_status")
+	if rename.Revision != before.Revision || rename.TitlesRevision == first.TitlesRevision {
+		t.Fatalf("unexpected revisions after rename: %+v", rename)
+	}
+	for _, name := range []string{"get_overview", "list_sessions"} {
+		result := query(name)
+		if len(result.Rows) != 1 || result.Rows[0].Title != "检查工单查询" || result.Rows[0].ID != "sample" || result.Summary != before.Summary {
+			t.Fatalf("%s returned unexpected results: %+v", name, result)
+		}
+	}
+	if result := query("get_session"); result.SessionTitle != "检查工单查询" || result.Rows[0].Title != "" {
+		t.Fatalf("unexpected session or turn title: %+v", result)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if result := query("get_overview"); result.Rows[0].Title != "" || result.TitlesRevision == rename.TitlesRevision {
+		t.Fatalf("unexpected result after removing the title index: %+v", result)
+	}
+}
+
 func TestFixtures(t *testing.T) {
 	for _, tc := range []struct {
 		id   string
@@ -121,7 +177,7 @@ func TestIdentityAndPrivacy(t *testing.T) {
 		want int64
 	}{{"get_overview", Args{}, 420}, {"get_session", Args{Thread: "p"}, 300}, {"get_turn", Args{Thread: "p", Turn: "t", Children: true}, 420}} {
 		var r Result
-		if err := summarize(ledger, tc.op, tc.args, &r); err != nil || r.Summary.Total != tc.want {
+		if err := summarize(ledger, nil, tc.op, tc.args, &r); err != nil || r.Summary.Total != tc.want {
 			t.Fatalf("%v %+v", err, r)
 		}
 	}
@@ -138,7 +194,7 @@ func TestOpening(t *testing.T) {
 		events = append(events, Event{Context: Context{Thread: "t"}, Kind: "snapshot", Usage: Usage{Total: &n}})
 	}
 	var r Result
-	summarize(reconcile(events), "get_overview", Args{}, &r)
+	summarize(reconcile(events), nil, "get_overview", Args{}, &r)
 	if r.Summary.Opening != 100 || r.Summary.Unassigned != 60 || r.Summary.Total != 160 {
 		t.Fatal(r.Summary)
 	}

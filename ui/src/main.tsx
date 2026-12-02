@@ -18,7 +18,7 @@ echarts.use([
   MarkLineComponent,
   CanvasRenderer,
 ]);
-const bridge = new App({ name: "codex-context-panel", version: "0.1.1" }, {});
+const bridge = new App({ name: "codex-context-panel", version: "0.1.2" }, {});
 const connected = bridge.connect();
 connected.catch(() => {});
 type Params = Record<string, string | number | boolean>;
@@ -38,6 +38,7 @@ type Counts = {
 type Row = Counts & {
   ID: string;
   Project: string;
+  Title?: string;
   Model: string;
   Time: string;
 };
@@ -67,6 +68,8 @@ type Result = {
   State: string;
   Updated: string;
   Revision: number;
+  TitlesRevision: number;
+  SessionTitle?: string;
   Issues: number;
   Latest?: Sample;
   Summary: Counts;
@@ -84,6 +87,7 @@ async function read(name: string, args: Params = {}): Promise<Result> {
   return v.structuredContent as Result;
 }
 const num = (n?: number) => (n == null ? "—" : n.toLocaleString("en"));
+const sessionLabel = (r: Row) => [r.Project, r.Title || r.ID].filter(Boolean).join(" / ");
 const percent = (a?: number, b?: number) =>
   a == null || !b
     ? "—"
@@ -310,7 +314,7 @@ function Panel() {
       document.removeEventListener("visibilitychange", poll);
     };
   }, [refresh]);
-  const version = [status?.Revision, status?.State, refresh].join("-");
+  const version = [status?.Revision, status?.TitlesRevision, status?.State, refresh].join("-");
   const listing = useRead(
     detail ? "list_sessions" : "",
     { cursor: listPage },
@@ -359,11 +363,11 @@ function Panel() {
             <select value={thread} onChange={(e) => session(e.target.value)}>
               <option value="">Select a session…</option>
               {thread && !listing.value?.Rows?.some((v) => v.ID === thread) && (
-                <option>{thread}</option>
+                <option value={thread} title={thread}>{value?.SessionTitle || thread}</option>
               )}
               {listing.value?.Rows?.map((r) => (
-                <option key={r.ID} value={r.ID}>
-                  {r.Project} / {r.ID}
+                <option key={r.ID} value={r.ID} title={r.ID}>
+                  {sessionLabel(r)}
                 </option>
               ))}
             </select>
@@ -472,12 +476,12 @@ function Panel() {
                   detail ? expand(turn === r.ID ? "" : r.ID) : session(r.ID)
                 }
               >
-                <span>
+                <span title={detail ? undefined : r.Title ? `${sessionLabel(r)}\n${r.ID}` : r.ID}>
                   {detail
                     ? r.ID
                       ? "Turn " + (s.Turns - cursor - i) + " · " + r.ID
                       : "Unassigned"
-                    : r.Project + " / " + r.ID}
+                    : sessionLabel(r)}
                 </span>
                 <span>{num(r.Responses)}</span>
                 <b>{num(r.Total)}</b>

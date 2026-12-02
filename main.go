@@ -46,7 +46,7 @@ func serve(ctx context.Context) error {
 	done := make(chan struct{})
 	go func() { s.run(ctx); close(done) }()
 	defer func() { cancel(); <-done }()
-	srv := mcp.NewServer(&mcp.Implementation{Name: "codex-context-panel", Version: "0.1.1"}, nil)
+	srv := mcp.NewServer(&mcp.Implementation{Name: "codex-context-panel", Version: "0.1.2"}, nil)
 	for _, entry := range []string{"global", "thread"} {
 		resource := uri
 		html := dashboard

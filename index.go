@@ -29,6 +29,7 @@ type Index struct {
 	watched        map[string]bool
 	ledger         *Ledger
 	ledgerRevision int64
+	titles         sessionTitles
 }
 
 func openIndex(root, dir string) (*Index, error) {

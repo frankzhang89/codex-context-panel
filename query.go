@@ -199,10 +199,13 @@ func reconcile(events []Event) Ledger {
 
 type Row struct {
 	ID, Project, Model, Time string
+	Title                    string `json:",omitempty"`
 	Counts
 }
 type Result struct {
 	Revision        int64
+	TitlesRevision  int64
+	SessionTitle    string `json:",omitempty"`
 	Updated, State  string
 	Issues          int
 	Summary         Counts
@@ -227,7 +230,7 @@ func page[T any](rows []T, a Args) ([]T, int) {
 	}
 	return rows[i:j], next
 }
-func summarize(l Ledger, name string, a Args, r *Result) error {
+func summarize(l Ledger, titles map[string]string, name string, a Args, r *Result) error {
 	loc := time.UTC
 	if a.Zone != "" {
 		var err error
@@ -358,10 +361,19 @@ func summarize(l Ledger, name string, a Args, r *Result) error {
 	} else {
 		r.Rows, r.Next = page(r.Rows, a)
 	}
+	if !detail {
+		for i := range r.Rows {
+			r.Rows[i].Title = titles[r.Rows[i].ID]
+		}
+	} else if name == "get_session" {
+		r.SessionTitle = titles[a.Thread]
+	}
 	return nil
 }
 func (s *Index) query(ctx context.Context, name string, a Args) (Result, error) {
 	var r Result
+	titles, titlesRevision := s.titles.read(s.root)
+	r.TitlesRevision = titlesRevision
 	s.mu.RLock()
 	r.State = s.state
 	s.mu.RUnlock()
@@ -383,7 +395,7 @@ func (s *Index) query(ctx context.Context, name string, a Args) (Result, error) 
 	if cached != nil && revision == r.Revision {
 		tx.Rollback()
 		r.Issues = cached.Issues
-		err = summarize(*cached, name, a, &r)
+		err = summarize(*cached, titles, name, a, &r)
 		return r, err
 	}
 	rows, err := tx.Query("SELECT event FROM events ORDER BY k,pos")
@@ -412,6 +424,6 @@ func (s *Index) query(ctx context.Context, name string, a Args) (Result, error) 
 	s.ledgerRevision = r.Revision
 	s.mu.Unlock()
 	r.Issues = l.Issues
-	err = summarize(l, name, a, &r)
+	err = summarize(l, titles, name, a, &r)
 	return r, err
 }
