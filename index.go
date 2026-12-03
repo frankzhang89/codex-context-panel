@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/fsnotify/fsnotify"
+	"github.com/klauspost/compress/zstd"
 	_ "modernc.org/sqlite"
 )
 
@@ -62,6 +63,15 @@ func fingerprint(f *os.File, n int64) string {
 	io.Copy(h, io.NewSectionReader(f, n-size, size))
 	return fmt.Sprintf("%x", h.Sum(nil))
 }
+
+func rolloutName(name string) string {
+	name = strings.TrimSuffix(name, ".zst")
+	if strings.HasPrefix(name, "rollout-") && strings.HasSuffix(name, ".jsonl") {
+		return name
+	}
+	return ""
+}
+
 func (s *Index) ingest(name string) error {
 	f, err := os.Open(name)
 	if err != nil {
@@ -72,8 +82,16 @@ func (s *Index) ingest(name string) error {
 	if err != nil {
 		return err
 	}
-	// A rollout keeps its name across archive moves. Isolate independent source roots.
-	key := fmt.Sprintf("%x", sha256.Sum256([]byte(filepath.Join(s.root, filepath.Base(name)))))
+	// Keep the same key across archive moves and changes in compression format.
+	base, compressed := strings.CutSuffix(filepath.Base(name), ".zst")
+	key := fmt.Sprintf("%x", sha256.Sum256([]byte(filepath.Join(s.root, base))))
+	var sourceSig string
+	if compressed {
+		if st.Size() == 0 {
+			return io.ErrUnexpectedEOF
+		}
+		sourceSig = fmt.Sprintf("zstd:%d:%d:%s", st.Size(), st.ModTime().UnixNano(), fingerprint(f, st.Size()))
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -87,7 +105,11 @@ func (s *Index) ingest(name string) error {
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	reset := err == nil && (st.Size() < offset || fingerprint(f, offset) != sig)
+	if compressed && sig == sourceSig {
+		return nil
+	}
+	// Compressed inputs are replayed from the start when their representation changes.
+	reset := err == nil && (compressed || st.Size() < offset || fingerprint(f, offset) != sig)
 	if reset {
 		if _, err = tx.Exec("DELETE FROM events WHERE k=?", key); err != nil {
 			return err
@@ -98,11 +120,20 @@ func (s *Index) ingest(name string) error {
 			return err
 		}
 	}
-	if st.Size() == offset && !reset {
+	if !compressed && st.Size() == offset && !reset {
 		return nil
 	}
 	start := offset
-	reader := bufio.NewReaderSize(io.NewSectionReader(f, offset, st.Size()-offset), 65536)
+	var input io.Reader = io.NewSectionReader(f, offset, st.Size()-offset)
+	if compressed {
+		decoder, err := zstd.NewReader(input, zstd.WithDecoderConcurrency(1))
+		if err != nil {
+			return err
+		}
+		defer decoder.Close()
+		input = decoder
+	}
+	reader := bufio.NewReaderSize(input, 65536)
 	for {
 		var line bytes.Buffer
 		var count int
@@ -142,12 +173,15 @@ func (s *Index) ingest(name string) error {
 		}
 		offset += int64(count)
 	}
-	if offset == start && !reset {
+	if !compressed && offset == start && !reset {
 		return nil
 	}
 	// Commit the events, reader state, and revision together so retries resume safely.
 	raw, _ = json.Marshal(c)
-	if _, err = tx.Exec("INSERT OR REPLACE INTO files VALUES(?,?,?,?)", key, offset, fingerprint(f, offset), raw); err != nil {
+	if !compressed {
+		sourceSig = fingerprint(f, offset)
+	}
+	if _, err = tx.Exec("INSERT OR REPLACE INTO files VALUES(?,?,?,?)", key, offset, sourceSig, raw); err != nil {
 		return err
 	}
 	if _, err = tx.Exec("UPDATE version SET revision=revision+1,updated=?", time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
@@ -158,7 +192,7 @@ func (s *Index) ingest(name string) error {
 func (s *Index) setState(v string) { s.mu.Lock(); s.state = v; s.mu.Unlock() }
 func (s *Index) scan(w *fsnotify.Watcher) {
 	state := "ready"
-	files := 0
+	paths := map[string]string{}
 	for _, sub := range []string{"sessions", "archived_sessions"} {
 		root := filepath.Join(s.root, sub)
 		err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
@@ -173,14 +207,10 @@ func (s *Index) scan(w *fsnotify.Watcher) {
 				}
 				return nil
 			}
-			if strings.HasPrefix(d.Name(), "rollout-") && strings.HasSuffix(d.Name(), ".jsonl") {
-				files++
-				if err := s.ingest(p); err != nil {
-					if errors.Is(err, fs.ErrPermission) {
-						state = "permission"
-					} else {
-						state = "partial"
-					}
+			if name := rolloutName(d.Name()); name != "" {
+				previous := paths[name]
+				if previous == "" || strings.HasSuffix(previous, ".zst") && strings.HasSuffix(p, ".jsonl") {
+					paths[name] = p
 				}
 			}
 			return nil
@@ -193,7 +223,14 @@ func (s *Index) scan(w *fsnotify.Watcher) {
 			}
 		}
 	}
-	if files == 0 && state == "ready" {
+	for _, p := range paths {
+		if err := s.ingest(p); errors.Is(err, fs.ErrPermission) {
+			state = "permission"
+		} else if err != nil && state != "permission" {
+			state = "partial"
+		}
+	}
+	if len(paths) == 0 && state == "ready" {
 		state = "waiting"
 	}
 	s.setState(state)
@@ -224,8 +261,12 @@ func (s *Index) run(ctx context.Context) {
 				events = nil
 				continue
 			}
-			if strings.HasSuffix(event.Name, ".jsonl") && strings.HasPrefix(filepath.Base(event.Name), "rollout-") && event.Op&(fsnotify.Write|fsnotify.Create) != 0 {
-				changed[event.Name] = true
+			if event.Op&(fsnotify.Write|fsnotify.Create) != 0 && rolloutName(filepath.Base(event.Name)) != "" {
+				if strings.HasSuffix(event.Name, ".jsonl") {
+					changed[event.Name] = true
+				} else {
+					dirty = true
+				}
 			} else if event.Op&(fsnotify.Create|fsnotify.Remove|fsnotify.Rename) != 0 {
 				delete(s.watched, event.Name)
 				dirty = true

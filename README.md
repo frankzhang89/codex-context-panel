@@ -18,12 +18,12 @@ To update, close the panel, extract the new version into the same marketplace di
 
 ## Data sources and metrics
 
-- The plugin uses `CODEX_CONTEXT_LOG_ROOT` first, then `CODEX_HOME`, then `.codex` in your home directory. It scans `sessions` and `archived_sessions` under that root. Set the log source in the host process environment.
+- The plugin uses `CODEX_CONTEXT_LOG_ROOT` first, then `CODEX_HOME`, then `.codex` in your home directory. It scans `sessions` and `archived_sessions` under that root for `rollout-*.jsonl` and `rollout-*.jsonl.zst`. If both formats exist for a rollout, it uses the plain JSONL file. Set the log source in the host process environment.
 - The plugin reads chat titles from `session_index.jsonl` in the same log root and keeps them in memory.
 - The SQLite index lives at `codex-context-panel/usage.sqlite` under your system's user cache directory. Set `CODEX_CONTEXT_DATA` to use a separate index directory. The plugin detects appends with fsnotify and rescans every 30 seconds. It commits events and the last complete line's position in the same transaction.
 - Latest request input is a single sample. Estimated context usage uses the effective window for that sample. A missing window displays as `—`. The cache hit rate is weighted by input tokens across responses that report both input and cached counts.
 - Recorded responses are counted once per unique response. Older logs that only contain cumulative totals show an opening balance and unassigned usage separately. Select **Include linked subagents** to count records with an explicit parent-child relationship.
-- The index stores selected event metadata. Queries return statistics to the current host. Prompts, tool arguments, and output bodies are excluded from the index. The normalized event format and response IDs can be reused for OpenTelemetry. This release collects JSONL logs.
+- The index stores selected event metadata. Queries return statistics to the current host. Prompts, tool arguments, and output bodies are excluded from the index. The normalized event format and response IDs can be reused for OpenTelemetry.
 
 ## Build and verify
 

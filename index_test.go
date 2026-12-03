@@ -9,6 +9,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 func TestPrivateBodyNeverLeavesCollector(t *testing.T) {
@@ -164,6 +166,79 @@ func TestFixtures(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRolloutCompressionLifecycle(t *testing.T) {
+	root := t.TempDir()
+	s, err := openIndex(root, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.db.Close() })
+	encoder, err := zstd.NewWriter(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { encoder.Close() })
+	fixture, err := os.ReadFile("testdata/rollout-legacy.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain := filepath.Join(root, "sessions", "rollout-legacy.jsonl")
+	compressed := filepath.Join(root, "archived_sessions", "rollout-legacy.jsonl.zst")
+	write := func(path string, data []byte) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	scan := func(want int64, state string) int64 {
+		t.Helper()
+		s.scan(nil)
+		result, err := s.query(context.Background(), "get_overview", Args{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.State != state || len(result.Days) != 1 || result.Days[0].Total != want {
+			t.Fatalf("want total %d in state %s, got %s %+v", want, state, result.State, result.Days)
+		}
+		var files int
+		if err := s.db.QueryRow("SELECT count(*) FROM files").Scan(&files); err != nil || files != 1 {
+			t.Fatalf("want one indexed rollout, got %d (%v)", files, err)
+		}
+		return result.Revision
+	}
+
+	write(plain, fixture)
+	original := scan(160, "ready")
+	extended := []byte(strings.TrimSpace(string(fixture)) + "\n" +
+		`{"timestamp":"2026-01-01T12:00:05Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":200}}}}` + "\n")
+	data := encoder.EncodeAll(extended, nil)
+	write(compressed, data)
+	if got := scan(160, "ready"); got != original {
+		t.Fatal("the compressed sibling changed the index while the plain log existed")
+	}
+	if err := os.Remove(plain); err != nil {
+		t.Fatal(err)
+	}
+	archived := scan(200, "ready")
+	if got := scan(200, "ready"); got != archived {
+		t.Fatal("an unchanged archive was indexed again")
+	}
+	write(compressed, data[:len(data)-1])
+	if got := scan(200, "partial"); got != archived {
+		t.Fatal("a truncated archive replaced valid usage")
+	}
+	write(compressed, data)
+	scan(200, "ready")
+	write(plain, extended)
+	scan(200, "ready")
+	write(plain, append(extended,
+		[]byte(`{"timestamp":"2026-01-01T12:00:06Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":260}}}}`+"\n")...))
+	scan(260, "ready")
 }
 func TestIdentityAndPrivacy(t *testing.T) {
 	n, m := int64(300), int64(120)
