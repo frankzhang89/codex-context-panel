@@ -2,23 +2,27 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 )
 
 type Args struct {
-	Thread   string `json:"thread,omitempty"`
-	Turn     string `json:"turn,omitempty"`
-	Children bool   `json:"children,omitempty"`
-	Project  string `json:"project,omitempty"`
-	Model    string `json:"model,omitempty"`
-	From     string `json:"from,omitempty"`
-	To       string `json:"to,omitempty"`
-	Zone     string `json:"zone,omitempty"`
-	Cursor   int    `json:"cursor,omitempty"`
-	Limit    int    `json:"limit,omitempty"`
+	Thread        string `json:"thread,omitempty"`
+	Turn          string `json:"turn,omitempty"`
+	Children      bool   `json:"children,omitempty"`
+	Project       string `json:"project,omitempty"`
+	Sort          string `json:"sort,omitempty"`
+	Model         string `json:"model,omitempty"`
+	From          string `json:"from,omitempty"`
+	To            string `json:"to,omitempty"`
+	Zone          string `json:"zone,omitempty"`
+	Cursor        int    `json:"cursor,omitempty"`
+	ActionsCursor int    `json:"actions_cursor,omitempty"`
+	Limit         int    `json:"limit,omitempty"`
 }
 type Counts struct{ Total, Input, Cached, Output, Responses, Tools, Turns, Unassigned, Opening, Covered, CoveredInput int64 }
 
@@ -64,10 +68,25 @@ type Ledger struct {
 	Issues   int
 }
 
+func (l Ledger) hasAncestor(thread, ancestor string) bool {
+	visited := map[string]bool{}
+	for parent := l.Sessions[thread].Parent; parent != "" && !visited[parent]; parent = l.Sessions[parent].Parent {
+		if parent == ancestor {
+			return true
+		}
+		visited[parent] = true
+	}
+	return false
+}
+
 // Each interval represents one advance of a continuous cumulative counter.
 type interval struct {
 	start, end, covered int64
 	sample              Event
+	previous            *Usage
+	nextBaseline        *Usage
+	coveredParts        tokenParts
+	incomplete          bool
 	opening             bool
 	sameTurn            bool
 }
@@ -108,6 +127,13 @@ func (s *segment) finish(l *Ledger) {
 		}
 		if i < len(spans) {
 			spans[i].covered += n
+			if parts, ok := e.Usage.parts(); ok {
+				for j, part := range parts {
+					spans[i].coveredParts[j] += part
+				}
+			} else {
+				spans[i].incomplete = true
+			}
 		}
 	}
 	for _, v := range spans {
@@ -122,6 +148,10 @@ func (s *segment) finish(l *Ledger) {
 		e := v.sample
 		e.Kind = "residual"
 		e.Usage = Usage{Total: &remainder}
+		if parts, ok := v.remainingParts(remainder); ok {
+			input := parts[0] + parts[1]
+			e.Usage.Input, e.Usage.Cached, e.Usage.Output = &input, &parts[0], &parts[2]
+		}
 		if v.opening {
 			e.Kind = "opening"
 		}
@@ -130,6 +160,26 @@ func (s *segment) finish(l *Ledger) {
 		}
 		l.Events = append(l.Events, e)
 	}
+}
+
+func (v interval) remainingParts(total int64) (tokenParts, bool) {
+	if v.previous == nil || v.incomplete {
+		return tokenParts{}, false
+	}
+	start, startOK := v.previous.parts()
+	end, endOK := v.sample.Usage.parts()
+	if !startOK || !endOK {
+		return tokenParts{}, false
+	}
+	for i := range end {
+		delta := end[i] - start[i]
+		if delta < 0 || delta < v.coveredParts[i] || delta-v.coveredParts[i] > total {
+			return tokenParts{}, false
+		}
+		end[i] = delta - v.coveredParts[i]
+		total -= end[i]
+	}
+	return end, total == 0
 }
 func reconcile(events []Event) Ledger {
 	l := Ledger{Sessions: map[string]Context{}}
@@ -170,23 +220,33 @@ func reconcile(events []Event) Ledger {
 				continue
 			}
 			start := int64(0)
+			var previous *Usage
 			sameTurn := e.FromStart
 			if k := len(s.intervals); k > 0 {
 				prev := s.intervals[k-1]
 				start = prev.end
+				previous = &prev.sample.Usage
+				if prev.nextBaseline != nil {
+					previous = prev.nextBaseline
+				}
 				sameTurn = prev.sample.Turn == e.Turn
 				if n < start {
 					// A falling counter starts a separate cumulative sequence.
 					s.finish(&l)
 					*s = segment{}
 					start = 0
+					previous = nil
 					e.FromStart = false
 					sameTurn = false
 					l.Issues++
 				}
 			}
 			if n > start || len(s.intervals) == 0 {
-				s.intervals = append(s.intervals, interval{start: start, end: n, sample: e, opening: len(s.intervals) == 0 && !e.FromStart, sameTurn: sameTurn})
+				s.intervals = append(s.intervals, interval{start: start, end: n, sample: e, previous: previous, opening: len(s.intervals) == 0 && !e.FromStart, sameTurn: sameTurn})
+			} else {
+				// A repeated total can still supply a newer snapshot of its components.
+				// Keep the original interval attribution and use this reading as the next baseline.
+				s.intervals[len(s.intervals)-1].nextBaseline = &e.Usage
 			}
 		}
 		l.Events = append(l.Events, e)
@@ -208,19 +268,24 @@ type Day struct {
 	Breakdown *UsageBreakdown `json:",omitempty"`
 }
 type Result struct {
-	Revision        int64
-	TitlesRevision  int64
-	SessionTitle    string `json:",omitempty"`
-	Updated, State  string
-	Issues          int
-	Summary         Counts
-	Rows            []Row
-	Days            []Day
-	Events, Trend   []Event
-	Latest          *Event
-	InputDelta      *int64
-	AfterCompaction bool
-	Next            int
+	Revision         int64
+	TitlesRevision   int64
+	SessionTitle     string `json:",omitempty"`
+	Updated, State   string
+	Issues           int
+	Summary          Counts
+	SummaryBreakdown *UsageBreakdown `json:",omitempty"`
+	Rows             []Row
+	Days             []Day
+	Events, Trend    []Event
+	Actions          []TurnAction `json:",omitempty"`
+	ResponseActions  []TurnAction `json:",omitempty"`
+	ActionsAvailable bool         `json:",omitempty"`
+	ActionsNext      int          `json:",omitempty"`
+	Latest           *Event
+	InputDelta       *int64
+	AfterCompaction  bool
+	Next             int
 }
 
 func page[T any](rows []T, a Args) ([]T, int) {
@@ -237,7 +302,7 @@ func page[T any](rows []T, a Args) ([]T, int) {
 	return rows[i:j], next
 }
 func summarize(l Ledger, titles map[string]string, name string, a Args, r *Result) error {
-	loc := time.UTC
+	loc := time.Local
 	if a.Zone != "" {
 		var err error
 		loc, err = time.LoadLocation(a.Zone)
@@ -258,20 +323,15 @@ func summarize(l Ledger, titles map[string]string, name string, a Args, r *Resul
 		return m[id]
 	}
 	detail := name == "get_session" || name == "get_turn"
+	project := strings.ToLower(strings.TrimSpace(a.Project))
+	if name == "get_overview" || name == "get_session" {
+		r.SummaryBreakdown = &UsageBreakdown{}
+	}
 	for _, e := range l.Events {
 		c := l.Sessions[e.Thread]
 		turn := e.Turn
 		if detail && e.Thread != a.Thread {
-			if !a.Children {
-				continue
-			}
-			visited := map[string]bool{}
-			parent := c.Parent
-			for parent != "" && parent != a.Thread && !visited[parent] {
-				visited[parent] = true
-				parent = l.Sessions[parent].Parent
-			}
-			if parent != a.Thread {
+			if !a.Children || !l.hasAncestor(e.Thread, a.Thread) {
 				continue
 			}
 			// Attribute a descendant's work to the originating turn.
@@ -280,7 +340,7 @@ func summarize(l Ledger, titles map[string]string, name string, a Args, r *Resul
 		if name == "get_turn" && turn != a.Turn {
 			continue
 		}
-		if a.Project != "" && c.Project != a.Project || a.Model != "" && e.Model != a.Model {
+		if project != "" && !strings.Contains(strings.ToLower(c.Project), project) || a.Model != "" && e.Model != a.Model {
 			continue
 		}
 		t, _ := time.Parse(time.RFC3339Nano, e.Time)
@@ -309,6 +369,9 @@ func summarize(l Ledger, titles map[string]string, name string, a Args, r *Resul
 			}
 		}
 		if e.Kind == "response" || e.Kind == "residual" || e.Kind == "opening" {
+			if r.SummaryBreakdown != nil {
+				r.SummaryBreakdown.add(e)
+			}
 			entry := days[day]
 			if entry == nil {
 				entry = &Day{Row: Row{ID: day}}
@@ -359,8 +422,28 @@ func summarize(l Ledger, titles map[string]string, name string, a Args, r *Resul
 		}
 		r.Rows = append(r.Rows, *v)
 	}
+	order := ""
+	if name == "get_overview" {
+		order = a.Sort
+	}
 	sort.Slice(r.Rows, func(i, j int) bool {
 		x, y := r.Rows[i], r.Rows[j]
+		switch order {
+		case "project":
+			xName, yName := strings.ToLower(x.Project), strings.ToLower(y.Project)
+			// path.Base returns "." when a session has no working directory.
+			xMissing, yMissing := xName == "" || xName == ".", yName == "" || yName == "."
+			if xMissing != yMissing {
+				return !xMissing
+			}
+			if !xMissing && xName != yName {
+				return xName < yName
+			}
+		case "updated":
+			if x.Time != y.Time {
+				return x.Time > y.Time
+			}
+		}
 		if !detail && x.Total != y.Total {
 			return x.Total > y.Total
 		}
@@ -410,9 +493,7 @@ func (s *Index) query(ctx context.Context, name string, a Args) (Result, error) 
 	cached, revision := s.ledger, s.ledgerRevision
 	s.mu.RUnlock()
 	if cached != nil && revision == r.Revision {
-		tx.Rollback()
-		r.Issues = cached.Issues
-		err = summarize(*cached, titles, name, a, &r)
+		err = queryLedger(tx, *cached, titles, name, a, &r)
 		return r, err
 	}
 	rows, err := tx.Query("SELECT event FROM events ORDER BY k,pos")
@@ -435,12 +516,25 @@ func (s *Index) query(ctx context.Context, name string, a Args) (Result, error) 
 	if err = rows.Err(); err != nil {
 		return r, err
 	}
+	if err = rows.Close(); err != nil {
+		return r, err
+	}
 	l := reconcile(events)
 	s.mu.Lock()
 	s.ledger = &l
 	s.ledgerRevision = r.Revision
 	s.mu.Unlock()
-	r.Issues = l.Issues
-	err = summarize(l, titles, name, a, &r)
+	err = queryLedger(tx, l, titles, name, a, &r)
 	return r, err
+}
+
+func queryLedger(tx *sql.Tx, l Ledger, titles map[string]string, name string, a Args, r *Result) error {
+	r.Issues = l.Issues
+	if err := summarize(l, titles, name, a, r); err != nil {
+		return err
+	}
+	if name == "get_turn" {
+		return loadTurnActions(tx, l, a, r)
+	}
+	return nil
 }

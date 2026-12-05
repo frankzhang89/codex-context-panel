@@ -19,7 +19,7 @@ echarts.use([
   MarkLineComponent,
   CanvasRenderer,
 ]);
-const bridge = new App({ name: "codex-context-panel", version: "0.1.3" }, {});
+const bridge = new App({ name: "codex-context-panel", version: "0.2.1" }, {});
 const connected = bridge.connect();
 connected.catch(() => {});
 type Params = Record<string, string | number | boolean>;
@@ -50,6 +50,7 @@ type UsageBreakdown = {
   Output?: number;
   Thinking?: number;
   Response?: number;
+  Unsplit?: number;
   Partial?: boolean;
 };
 type Day = Row & { Breakdown?: UsageBreakdown };
@@ -71,6 +72,7 @@ const tokenColors = {
 };
 type Sample = {
   ID: string;
+  Thread: string;
   Time: string;
   Kind: string;
   Source: string;
@@ -89,6 +91,13 @@ type Sample = {
     >
   >;
 };
+type TurnAction = {
+  Step: number;
+  Thread: string;
+  Turn: string;
+  Name: string;
+  ResponseID?: string;
+};
 type Result = {
   InputDelta?: number;
   AfterCompaction: boolean;
@@ -100,10 +109,12 @@ type Result = {
   Issues: number;
   Latest?: Sample;
   Summary: Counts;
+  SummaryBreakdown?: UsageBreakdown;
   Rows: Row[] | null;
   Days: Day[] | null;
   Trend: Sample[] | null;
   Events: Sample[] | null;
+  ResponseActions?: TurnAction[];
   Next: number;
 };
 async function read(name: string, args: Params = {}): Promise<Result> {
@@ -120,7 +131,25 @@ const percent = (a?: number, b?: number) =>
     ? "—"
     : ((100 * a) / b).toLocaleString("en", { maximumFractionDigits: 2 }) +
       "%";
-const clock = (s?: string) => (s ? new Date(s).toLocaleString("en") : "—");
+const systemZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+const localTime = new Intl.DateTimeFormat("en", {
+  timeZone: systemZone,
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hourCycle: "h23",
+});
+const localDate = new Intl.DateTimeFormat("en", {
+  timeZone: systemZone,
+  year: "numeric",
+  month: "short",
+  day: "numeric",
+});
+function clock(value?: string) {
+  const stamp = value ? Date.parse(value) : NaN;
+  if (!Number.isFinite(stamp)) return "—";
+  return `${localDate.format(stamp)}, ${localTime.format(stamp)}`;
+}
 
 function tokenCount(n?: number, total?: number): number | undefined {
   return n != null && Number.isInteger(n) && n >= 0 && (total == null || n <= total)
@@ -379,35 +408,40 @@ function Responses({
     version,
   );
   const tokens = (value?: number) => formatTokens(value, unit);
+  if (error) return <section role="alert">{error}</section>;
+  if (!value) return <section>Loading turn details…</section>;
   return (
     <section>
-      {error ??
-        (value
-          ? (value.Events ?? []).map((e, i) => (
-              <article key={i}>
-                <b>
-                  {e.ID || "Response"} · {e.Model}
-                </b>
-                <small>
-                  {clock(e.Time)} · {e.Source}
-                </small>
-                <p>
-                  Input {tokens(e.Usage.input_tokens)} · Cache reads{" "}
-                  {tokens(e.Usage.cached_input_tokens)} · Cache writes{" "}
-                  {tokens(e.Usage.cache_write_input_tokens)} · Uncached input{" "}
-                  {tokens(
-                    e.Usage.input_tokens != null &&
-                      e.Usage.cached_input_tokens != null
-                      ? e.Usage.input_tokens - e.Usage.cached_input_tokens
-                      : undefined,
-                  )}
-                  {" · Output "}{tokens(e.Usage.output_tokens)} · Reasoning{" "}
-                  {tokens(e.Usage.reasoning_output_tokens)}
-                </p>
-              </article>
-            ))
-          : "Loading responses…")}
-      <Pager cursor={cursor} next={value?.Next} change={set} />
+      {!value.Events?.length && <p>No responses recorded for this turn.</p>}
+      {(value.Events ?? []).map((e, i) => {
+        const actions = (value.ResponseActions ?? []).filter(
+          (action) => action.Thread === e.Thread && action.Turn === e.Turn && action.ResponseID === e.ID,
+        );
+        return (
+          <article key={i}>
+            <b>
+              {e.ID || "Response"} · {e.Model}
+            </b>
+            <small>
+              {clock(e.Time)} · {e.Source}
+            </small>
+            <p>
+              Input {tokens(e.Usage.input_tokens)} · Cache reads{" "}
+              {tokens(e.Usage.cached_input_tokens)} · Cache writes{" "}
+              {tokens(e.Usage.cache_write_input_tokens)} · Uncached input{" "}
+              {tokens(requestBreakdown(e.Usage).Uncached)}
+              {" · Output "}{tokens(e.Usage.output_tokens)} · Reasoning{" "}
+              {tokens(e.Usage.reasoning_output_tokens)}
+            </p>
+            {!!actions.length && (
+              <ul className="response-actions" aria-label="Response actions">
+                {actions.map((action) => <li key={action.Step}>{action.Name}</li>)}
+              </ul>
+            )}
+          </article>
+        );
+      })}
+      <Pager cursor={cursor} next={value.Next} change={set} />
     </section>
   );
 }
@@ -448,12 +482,12 @@ function Panel() {
     [childrenOn, include] = useState(false),
     [cursor, page] = useState(0),
     [listPage, listAt] = useState(0);
+  const [sessionSort, setSessionSort] = useState("usage");
   const [filters, filter] = useState({
     from: "",
     to: "",
     project: "",
     model: "",
-    zone: Intl.DateTimeFormat().resolvedOptions().timeZone,
   });
   const [status, setStatus] = useState<Result>(),
     [stale, mark] = useState(false),
@@ -515,7 +549,9 @@ function Panel() {
   );
   const data = useRead(
     detail ? (thread ? "get_session" : "") : "get_overview",
-    detail ? { thread, children: childrenOn, cursor } : { ...filters, cursor },
+    detail
+      ? { thread, children: childrenOn, cursor }
+      : { ...filters, zone: systemZone, sort: sessionSort, cursor },
     version,
   );
   const value = data.value,
@@ -606,7 +642,6 @@ function Panel() {
           {Object.entries({
             from: "Start date",
             to: "End date",
-            zone: "Time zone",
             project: "Project",
             model: "Model",
           }).map(([k, label]) => (
@@ -653,6 +688,12 @@ function Panel() {
           <div className="stats">
             {Object.entries({
               "Total tokens": tokens(s.Total),
+              "Cached input": tokens(value.SummaryBreakdown?.Cached),
+              "Uncached input": tokens(value.SummaryBreakdown?.Uncached),
+              "Output": tokens(value.SummaryBreakdown?.Output),
+              ...(value.SummaryBreakdown?.Unsplit
+                ? { Unclassified: tokens(value.SummaryBreakdown.Unsplit) }
+                : {}),
               "User turns": num(s.Turns),
               "Recorded responses": num(s.Responses),
               "Tool calls": num(s.Tools),
@@ -677,43 +718,6 @@ function Panel() {
           <h2>{detail ? "Context usage over time" : "Daily usage"}</h2>
           {detail && <small>Each bar shows cached input, uncached input, and output for one request.</small>}
           <Chart result={value} detail={detail} select={expand} unit={unit} />
-          <h2>{detail ? "Usage by turn" : "Sessions by usage"}</h2>
-          <div className="row heading">
-            <span>{detail ? "Turn" : "Project / Session"}</span>
-            <span>Responses</span>
-            <span>Total tokens</span>
-          </div>
-          {(value.Rows ?? []).map((r, i) => (
-            <React.Fragment key={r.ID}>
-              <button
-                className="row"
-                onClick={() =>
-                  detail ? expand(turn === r.ID ? "" : r.ID) : session(r.ID)
-                }
-              >
-                <span title={detail ? undefined : r.Title ? `${sessionLabel(r)}\n${r.ID}` : r.ID}>
-                  {detail
-                    ? r.ID
-                      ? "Turn " + (s.Turns - cursor - i) + " · " + r.ID
-                      : "Unassigned"
-                    : sessionLabel(r)}
-                </span>
-                <span>{num(r.Responses)}</span>
-                <b>{tokens(r.Total)}</b>
-              </button>
-              {detail && turn !== "" && turn === r.ID && (
-                <Responses
-                  thread={thread}
-                  turn={turn}
-                  childrenOn={childrenOn}
-                  version={version}
-                  unit={unit}
-                />
-              )}
-            </React.Fragment>
-          ))}
-          {!value.Rows?.length && <p>No records match the current filters.</p>}
-          <Pager cursor={cursor} next={value.Next} change={page} />
         </>
       ) : (
         <p>
@@ -721,6 +725,74 @@ function Panel() {
             ? "Select an indexed session to see usage by turn."
             : "Loading usage…"}
         </p>
+      )}
+      {!detail && (
+        <div className="session-ranking-heading">
+          <h2>Sessions by usage</h2>
+          <label>
+            Sort by
+            <select
+              value={sessionSort}
+              onChange={(e) => {
+                setSessionSort(e.target.value);
+                page(0);
+              }}
+            >
+              <option value="usage">Usage (highest first)</option>
+              <option value="project">Project (A–Z)</option>
+              <option value="updated">Updated (newest first)</option>
+            </select>
+          </label>
+        </div>
+      )}
+      {!data.error && !listing.error && value && s && (
+        <>
+          {detail && <h2>Usage by turn</h2>}
+          <div className={detail ? "row turn-row heading" : "row heading"}>
+            <span>{detail ? "Turn" : "Project / Session"}</span>
+            {detail && <span>Cache hit rate</span>}
+            <span>Responses</span>
+            <span>Total tokens</span>
+          </div>
+          {(value.Rows ?? []).map((r, i) => {
+            const label = detail
+              ? r.ID ? `Turn ${s.Turns - cursor - i} · ${r.ID}` : "Unassigned"
+              : sessionLabel(r);
+            const expanded = detail && turn !== "" && turn === r.ID;
+            return (
+              <React.Fragment key={r.ID}>
+                <button
+                  className={detail ? "row turn-row" : "row"}
+                  aria-expanded={detail && r.ID ? expanded : undefined}
+                  onClick={() => detail ? expand(expanded ? "" : r.ID) : session(r.ID)}
+                >
+                  <span title={detail ? label : r.Title ? `${label}\n${r.ID}` : r.ID}>
+                    {label}
+                  </span>
+                  {detail && (
+                    <span title={r.Covered < r.Responses ? `Cache field coverage ${r.Covered}/${r.Responses}` : undefined}>
+                      {percent(r.Cached, r.CoveredInput)}
+                    </span>
+                  )}
+                  <span>{num(r.Responses)}</span>
+                  <b>{tokens(r.Total)}</b>
+                </button>
+                {expanded && (
+                  <Responses
+                    key={`${thread}/${turn}/${childrenOn}`}
+                    thread={thread}
+                    turn={turn}
+                    childrenOn={childrenOn}
+                    version={version}
+                    unit={unit}
+                  />
+                )}
+              </React.Fragment>
+            );
+          })}
+          {!value.Rows?.length && <p>No records match the current filters.</p>}
+          <Pager cursor={cursor} next={value.Next} change={page} />
+        </>
       )}
     </main>
   );

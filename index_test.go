@@ -312,14 +312,14 @@ func TestDailyUsageBreakdown(t *testing.T) {
 		want    int64
 		details UsageBreakdown
 	}{
-		{"complete", Args{To: "2026-01-01"}, 120, UsageBreakdown{
+		{"complete", Args{Zone: "UTC", To: "2026-01-01"}, 120, UsageBreakdown{
 			Input: count(100), Cached: count(75), Uncached: count(25), Output: count(20), Thinking: count(0), Response: count(20),
 		}},
-		{"incomplete", Args{From: "2026-01-02"}, 130, UsageBreakdown{
-			Input: count(30), Output: count(10), Partial: true,
+		{"incomplete", Args{Zone: "UTC", From: "2026-01-02"}, 130, UsageBreakdown{
+			Input: count(30), Output: count(10), Unsplit: 120, Partial: true,
 		}},
 		{"combined", Args{Zone: "Asia/Shanghai"}, 250, UsageBreakdown{
-			Input: count(130), Cached: count(75), Uncached: count(25), Output: count(30), Thinking: count(0), Response: count(20), Partial: true,
+			Input: count(130), Cached: count(75), Uncached: count(25), Output: count(30), Thinking: count(0), Response: count(20), Unsplit: 120, Partial: true,
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -338,7 +338,7 @@ func TestDailyUsageBreakdown(t *testing.T) {
 	if err := summarize(reconcile([]Event{legacy}), nil, "get_overview", Args{}, &r); err != nil {
 		t.Fatal(err)
 	}
-	if len(r.Days) != 1 || r.Days[0].Total != 90 || !reflect.DeepEqual(r.Days[0].Breakdown, &UsageBreakdown{Partial: true}) {
+	if len(r.Days) != 1 || r.Days[0].Total != 90 || !reflect.DeepEqual(r.Days[0].Breakdown, &UsageBreakdown{Unsplit: 90, Partial: true}) {
 		t.Fatalf("unexpected legacy breakdown: %+v", r.Days)
 	}
 }

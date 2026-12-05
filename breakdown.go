@@ -8,27 +8,53 @@ type UsageBreakdown struct {
 	Output   *int64 `json:",omitempty"`
 	Thinking *int64 `json:",omitempty"`
 	Response *int64 `json:",omitempty"`
+	Unsplit  int64  `json:",omitempty"`
 	Partial  bool
 }
 
 func (b *UsageBreakdown) add(e Event) {
-	if e.Kind != "response" {
-		// Opening balances and residuals contribute to the total only.
-		b.Partial = true
-		return
-	}
 	u := e.Usage
 	input, output := tokenCount(u.Input), tokenCount(u.Output)
 	cached, thinking := tokenSubset(u.Cached, input), tokenSubset(u.Reason, output)
+	if input == nil {
+		cached = nil
+	}
+	total, hasTotal := u.amount()
+	remaining := total
+	if cached != nil {
+		remaining -= *input
+	}
+	if hasTotal && (remaining < 0 || output != nil && *output > remaining) {
+		b.Unsplit += max(total, 0)
+		b.Partial = true
+		return
+	}
+	if output != nil {
+		remaining -= *output
+	}
+	b.Unsplit += max(remaining, 0)
 	b.addCount(&b.Input, input)
 	b.addCount(&b.Cached, cached)
 	b.addCount(&b.Uncached, tokenDifference(input, cached))
 	b.addCount(&b.Output, output)
 	b.addCount(&b.Thinking, thinking)
 	b.addCount(&b.Response, tokenDifference(output, thinking))
-	if input != nil && output != nil && u.Total != nil && *u.Total != *input+*output {
+	if remaining > 0 || input != nil && output != nil && u.Total != nil && *u.Total != *input+*output {
 		b.Partial = true
 	}
+}
+
+// Each component must be known and the three components must reconcile.
+type tokenParts [3]int64
+
+func (u Usage) parts() (tokenParts, bool) {
+	input, output := tokenCount(u.Input), tokenCount(u.Output)
+	cached := tokenSubset(u.Cached, input)
+	total, ok := u.amount()
+	if input == nil || output == nil || cached == nil || !ok || total < *input || total-*input != *output {
+		return tokenParts{}, false
+	}
+	return tokenParts{*cached, *input - *cached, *output}, true
 }
 
 func (b *UsageBreakdown) addCount(sum **int64, count *int64) {

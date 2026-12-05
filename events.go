@@ -129,10 +129,7 @@ func parse(line []byte, c *Context) (Event, bool, error) {
 		return Event{}, false, nil
 	}
 	e.Context = *c
-	if stamp, err := time.Parse(time.RFC3339Nano, r.Timestamp); err == nil {
-		// Fixed-width UTC timestamps sort chronologically as strings.
-		e.Time = stamp.UTC().Format("2006-01-02T15:04:05.000000000Z")
-	}
+	e.Time = normalizedTime(r.Timestamp)
 	if p.Thread != "" {
 		e.Thread = p.Thread
 	}
@@ -143,4 +140,12 @@ func parse(line []byte, c *Context) (Event, bool, error) {
 		e.RootTurn = p.RootTurn
 	}
 	return e, e.Thread != "", nil
+}
+
+func normalizedTime(raw string) string {
+	if stamp, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		// Fixed-width UTC timestamps sort chronologically as strings.
+		return stamp.UTC().Format("2006-01-02T15:04:05.000000000Z")
+	}
+	return raw
 }

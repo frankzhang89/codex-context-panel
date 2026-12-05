@@ -46,7 +46,7 @@ func serve(ctx context.Context) error {
 	done := make(chan struct{})
 	go func() { s.run(ctx); close(done) }()
 	defer func() { cancel(); <-done }()
-	srv := mcp.NewServer(&mcp.Implementation{Name: "codex-context-panel", Version: "0.1.4"}, nil)
+	srv := mcp.NewServer(&mcp.Implementation{Name: "codex-context-panel", Version: "0.2.1"}, nil)
 	for _, entry := range []string{"global", "thread"} {
 		resource := uri
 		html := dashboard
@@ -68,7 +68,7 @@ func serve(ctx context.Context) error {
 			return nil, r, err
 		})
 	}
-	for name, description := range map[string]string{"get_status": "Read indexing status and revision", "list_sessions": "List local sessions ranked by usage", "get_overview": "Read filtered daily usage and session rankings", "get_session": "Read usage and turns for a selected thread", "get_turn": "Read recorded responses for a selected turn"} {
+	for name, description := range map[string]string{"get_status": "Read indexing status and revision", "list_sessions": "List local sessions ranked by usage", "get_overview": "Read filtered daily usage and session rankings", "get_session": "Read usage and turns for a selected thread", "get_turn": "Read recorded responses, actions, and cache usage for a selected turn"} {
 		t := &mcp.Tool{Name: name, Description: description, Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}, Meta: mcp.Meta{"ui": map[string]any{"visibility": []string{"app"}}}}
 		mcp.AddTool(srv, t, func(ctx context.Context, _ *mcp.CallToolRequest, a Args) (*mcp.CallToolResult, Result, error) {
 			r, err := s.query(ctx, name, a)

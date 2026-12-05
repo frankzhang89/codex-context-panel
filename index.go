@@ -45,6 +45,9 @@ func openIndex(root, dir string) (*Index, error) {
 	_, err = db.Exec(`PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;
  CREATE TABLE IF NOT EXISTS files(k TEXT PRIMARY KEY, offset INTEGER, fingerprint TEXT, context BLOB);
  CREATE TABLE IF NOT EXISTS events(k TEXT, pos INTEGER, event BLOB, PRIMARY KEY(k,pos));
+ CREATE TABLE IF NOT EXISTS action_files(k TEXT PRIMARY KEY, offset INTEGER, fingerprint TEXT, context BLOB);
+ CREATE TABLE IF NOT EXISTS action_records(k TEXT, pos INTEGER, thread TEXT, turn TEXT, record BLOB, PRIMARY KEY(k,pos));
+ CREATE INDEX IF NOT EXISTS action_records_by_turn ON action_records(thread,turn);
  CREATE TABLE IF NOT EXISTS version(id INTEGER PRIMARY KEY, revision INTEGER, updated TEXT);
  INSERT OR IGNORE INTO version VALUES(1,0,'');`)
 	if err != nil {
@@ -101,17 +104,20 @@ func (s *Index) ingest(name string) error {
 	var sig string
 	var raw []byte
 	var c Context
+	var actions actionContext
 	err = tx.QueryRow("SELECT offset,fingerprint,context FROM files WHERE k=?", key).Scan(&offset, &sig, &raw)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	if compressed && sig == sourceSig {
-		return nil
-	}
+	unchangedArchive := compressed && sig == sourceSig
+	previousOffset := offset
 	// Compressed inputs are replayed from the start when their representation changes.
-	reset := err == nil && (compressed || st.Size() < offset || fingerprint(f, offset) != sig)
+	reset := err == nil && !unchangedArchive && (compressed || st.Size() < offset || fingerprint(f, offset) != sig)
 	if reset {
 		if _, err = tx.Exec("DELETE FROM events WHERE k=?", key); err != nil {
+			return err
+		}
+		if _, err = tx.Exec("DELETE FROM action_records WHERE k=?", key); err != nil {
 			return err
 		}
 		offset = 0
@@ -120,9 +126,46 @@ func (s *Index) ingest(name string) error {
 			return err
 		}
 	}
-	if !compressed && st.Size() == offset && !reset {
-		return nil
+	var actionRaw []byte
+	var actionsOffset int64
+	var actionsSig string
+	backfill := false
+	if !reset {
+		err = tx.QueryRow("SELECT offset,fingerprint,context FROM action_files WHERE k=?", key).Scan(&actionsOffset, &actionsSig, &actionRaw)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		// An older executable may have advanced or replaced the usage index.
+		if actionRaw != nil && (actionsOffset != offset || actionsSig != sig) {
+			if _, err = tx.Exec("DELETE FROM action_records WHERE k=?", key); err != nil {
+				return err
+			}
+			actionRaw = nil
+			backfill = true
+		}
+		if actionRaw != nil {
+			if err := json.Unmarshal(actionRaw, &actions); err != nil {
+				return err
+			}
+		}
 	}
+	backfill = backfill || offset > 0 && actionRaw == nil
+	if backfill {
+		indexed, err := replayActions(tx, key, f, st.Size(), offset, compressed, &actions)
+		if err != nil {
+			return err
+		}
+		if indexed != offset {
+			return io.ErrUnexpectedEOF
+		}
+	}
+	if unchangedArchive || !compressed && st.Size() == offset && !reset {
+		if !backfill {
+			return nil
+		}
+		return commitIndex(tx, key, offset, sig, actions)
+	}
+
 	start := offset
 	var input io.Reader = io.NewSectionReader(f, offset, st.Size()-offset)
 	if compressed {
@@ -133,6 +176,60 @@ func (s *Index) ingest(name string) error {
 		defer decoder.Close()
 		input = decoder
 	}
+	offset, err = readRollout(input, start, func(pos int64, line []byte, oversized bool) error {
+		e, keep, parseErr := parse(line, &c)
+		if oversized || parseErr != nil {
+			e = Event{Context: c, Kind: "bad"}
+			keep = true
+			line = nil
+		}
+		if keep {
+			data, _ := json.Marshal(e)
+			if _, err := tx.Exec("INSERT INTO events VALUES(?,?,?)", key, pos, data); err != nil {
+				return err
+			}
+		}
+		return indexAction(tx, key, pos, line, &actions)
+	})
+	if err != nil {
+		return err
+	}
+	if reset && (compressed || strings.HasPrefix(sig, "zstd:")) && offset < previousOffset {
+		return io.ErrUnexpectedEOF
+	}
+	if !compressed && offset == start && !reset && !backfill {
+		return nil
+	}
+	// Commit the events, reader state, and revision together so retries resume safely.
+	raw, _ = json.Marshal(c)
+	if !compressed {
+		sourceSig = fingerprint(f, offset)
+	}
+	if _, err = tx.Exec("INSERT OR REPLACE INTO files VALUES(?,?,?,?)", key, offset, sourceSig, raw); err != nil {
+		return err
+	}
+	return commitIndex(tx, key, offset, sourceSig, actions)
+}
+
+func replayActions(tx *sql.Tx, key string, f *os.File, size, offset int64, compressed bool, actions *actionContext) (int64, error) {
+	var input io.Reader = io.NewSectionReader(f, 0, size)
+	if compressed {
+		decoder, err := zstd.NewReader(input, zstd.WithDecoderConcurrency(1))
+		if err != nil {
+			return 0, err
+		}
+		defer decoder.Close()
+		input = decoder
+	}
+	return readRollout(io.LimitReader(input, offset), 0, func(pos int64, line []byte, oversized bool) error {
+		if oversized {
+			line = nil
+		}
+		return indexAction(tx, key, pos, line, actions)
+	})
+}
+
+func readRollout(input io.Reader, offset int64, consume func(int64, []byte, bool) error) (int64, error) {
 	reader := bufio.NewReaderSize(input, 65536)
 	for {
 		var line bytes.Buffer
@@ -153,35 +250,26 @@ func (s *Index) ingest(name string) error {
 				// Leave an unterminated record for the next append.
 				count = 0
 			} else if readErr != nil {
-				return readErr
+				return offset, readErr
 			}
 			break
 		}
 		if count == 0 {
-			break
+			return offset, nil
 		}
-		e, keep, parseErr := parse(line.Bytes(), &c)
-		if oversized || parseErr != nil {
-			e = Event{Context: c, Kind: "bad"}
-			keep = true
-		}
-		if keep {
-			data, _ := json.Marshal(e)
-			if _, err = tx.Exec("INSERT INTO events VALUES(?,?,?)", key, offset, data); err != nil {
-				return err
-			}
+		if err := consume(offset, line.Bytes(), oversized); err != nil {
+			return offset, err
 		}
 		offset += int64(count)
 	}
-	if !compressed && offset == start && !reset {
-		return nil
+}
+
+func commitIndex(tx *sql.Tx, key string, offset int64, signature string, actions actionContext) error {
+	raw, err := json.Marshal(actions)
+	if err != nil {
+		return err
 	}
-	// Commit the events, reader state, and revision together so retries resume safely.
-	raw, _ = json.Marshal(c)
-	if !compressed {
-		sourceSig = fingerprint(f, offset)
-	}
-	if _, err = tx.Exec("INSERT OR REPLACE INTO files VALUES(?,?,?,?)", key, offset, sourceSig, raw); err != nil {
+	if _, err = tx.Exec("INSERT OR REPLACE INTO action_files VALUES(?,?,?,?)", key, offset, signature, raw); err != nil {
 		return err
 	}
 	if _, err = tx.Exec("UPDATE version SET revision=revision+1,updated=?", time.Now().UTC().Format(time.RFC3339Nano)); err != nil {

@@ -96,11 +96,15 @@ async function probe(append) {
       const session = await tool("get_session", { thread: "sample" });
       assert.equal(session.Latest.Usage.input_tokens, 1500);
       assert.equal(session.Trend.at(-1).Usage.reasoning_output_tokens, 50);
-      assert.equal(
-        (await tool("get_turn", { thread: "sample", turn: "T1" })).Events
-          .length,
-        2,
-      );
+      assert.deepEqual(session.SummaryBreakdown, overview.Days[0].Breakdown);
+      assert.equal((await tool("get_overview", { project: " AMP " })).Summary.Total, 4950);
+      assert.equal((await tool("get_overview", { project: "%amp%" })).Summary.Total, 0);
+      const turn = await tool("get_turn", { thread: "sample", turn: "T1" });
+      assert.equal(turn.Events.length, 2);
+      assert.equal(turn.Summary.Cached / turn.Summary.CoveredInput, 0.7);
+      assert.deepEqual(turn.Actions.map((action) => action.Name), ["read_file", "reply"]);
+      assert.equal(turn.Actions[0].Status, "completed");
+      assert.deepEqual(turn.ResponseActions.map((action) => action.ResponseID), ["R1", "R1"]);
       const event = {
         timestamp: "2026-01-01T12:00:10Z",
         type: "token_usage_record",
@@ -115,6 +119,7 @@ async function probe(append) {
       const updated = await waitTotal(4951);
       assert.equal(updated.Days[0].Breakdown.Partial, true);
       assert.equal(updated.Days[0].Breakdown.Uncached, 1500);
+      assert.equal(updated.SummaryBreakdown.Unsplit, 1);
       assert.equal(updated.Days[0].CoveredInput, 4500);
       assert.equal(updated.Days[0].Covered, 3);
       assert.equal(updated.Days[0].Responses, 4);

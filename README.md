@@ -1,6 +1,6 @@
 # codex-context-panel
 
-Codex Context Monitor tracks token usage from local Codex session logs. The Overview shows daily usage and ranks sessions by usage. In Current session, you can expand each turn to see its responses and their input, cache reads, output, and reasoning tokens. The Windows x64 package includes a native Go executable with an embedded React panel. It runs without Go, Node.js, or an API key.
+Codex Context Monitor tracks token usage from local Codex session logs. Overview shows daily usage and ranks sessions by usage. Both Overview and Current session show cumulative cached input, uncached input, and output. The turn list shows each turn's cache hit rate. Expand a turn to see per-response usage and action labels. The Windows x64 package includes a native Go executable with an embedded React panel. It runs without Go, Node.js, or an API key.
 
 ## Install and update on Windows
 
@@ -22,7 +22,10 @@ To update, close the panel, extract the new version into the same marketplace di
 - The plugin reads chat titles from `session_index.jsonl` in the same log root and keeps them in memory.
 - The SQLite index lives at `codex-context-panel/usage.sqlite` under your system's user cache directory. Set `CODEX_CONTEXT_DATA` to use a separate index directory. The plugin detects appends with fsnotify and rescans every 30 seconds. It commits events and the last complete line's position in the same transaction.
 - Latest request input is a single sample. Estimated context usage uses the effective window for that sample. A missing window displays as `—`. The cache hit rate is weighted by input tokens across responses that report both input and cached counts.
+- Project filtering matches any part of the working directory's final name, ignoring case and surrounding spaces. Timestamps use a 24-hour clock, and the panel uses the system time zone for both display and daily filters.
 - Recorded responses are counted once per unique response. Older logs that only contain cumulative totals show an opening balance and unassigned usage separately. Select **Include linked subagents** to count records with an explicit parent-child relationship.
+- Cumulative snapshots supply a token breakdown when adjacent counters can be reconciled with detailed responses. Any remaining usage appears as Unclassified.
+- Response action labels come from assistant replies and tool metadata linked to a response. The index backfills action metadata from readable rollouts on upgrade. Usage from existing indexes remains available when a source log is gone.
 - The index stores selected event metadata. Queries return statistics to the current host. Prompts, tool arguments, and output bodies are excluded from the index. The normalized event format and response IDs can be reused for OpenTelemetry.
 
 ## Build and verify
