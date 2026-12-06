@@ -67,7 +67,6 @@ const tokenColors = {
   uncached: "#f77796",
   output: "#ae87ee",
   unknown: "#9ca3af",
-  hitRate: "#21875b",
 };
 type Sample = {
   ID: string;
@@ -169,23 +168,23 @@ function usageTooltip(column: UsageColumn, incomplete: boolean, unit: TokenUnit)
   const heading = document.createElement("strong");
   heading.textContent = column.label;
   content.append(heading);
-  const rows = [
+  const rows: [name: string, value: string, color?: string, indent?: boolean][] = [
     ["Total tokens", tokens(column.total), tokenColors.total],
     ["Input", tokens(usage.Input), tokenColors.input],
     ["Cached input", tokens(usage.Cached), tokenColors.cached, true],
     ["Uncached input", tokens(usage.Uncached), tokenColors.uncached, true],
     ["Output", tokens(usage.Output), tokenColors.output],
-    ["Thinking", tokens(usage.Thinking), tokenColors.output, true],
-    ["Response", tokens(usage.Response), tokenColors.output, true],
-    ["Cache hit rate", column.cacheHitRate, tokenColors.hitRate],
-  ] as const;
+    ["Thinking", tokens(usage.Thinking), undefined, true],
+    ["Response", tokens(usage.Response), undefined, true],
+    ["Cache hit rate", column.cacheHitRate],
+  ];
   for (const [name, value, color, indent] of rows) {
     const row = document.createElement("div");
     const field = document.createElement("span");
     field.className = indent ? "usage-tooltip-label usage-tooltip-detail" : "usage-tooltip-label";
     const swatch = document.createElement("span");
     swatch.className = "usage-tooltip-swatch";
-    swatch.style.backgroundColor = color;
+    if (color) swatch.style.backgroundColor = color;
     swatch.setAttribute("aria-hidden", "true");
     field.append(swatch, name);
     const count = document.createElement("span");
